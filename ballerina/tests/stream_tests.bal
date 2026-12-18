@@ -34,7 +34,7 @@ const GEMINI_STREAM_TOOL_URL = "http://localhost:8094/llm/vertexai";
 const ANTHROPIC_STREAM_TEXT_URL = "http://localhost:8091/llm/vertexai";
 const ANTHROPIC_STREAM_TOOL_URL = "http://localhost:8095/llm/vertexai";
 const MISTRAL_STREAM_TEXT_URL = "http://localhost:8092/llm/vertexai";
-const MISTRAL_STREAM_TOOL_URL = "http://localhost:8096/llm/vertexai";
+const MISTRAL_STREAM_TOOL_URL = "http://localhost:8105/llm/vertexai";
 const OPEN_MODEL_STREAM_TEXT_URL = "http://localhost:8093/llm/vertexai";
 const ANTHROPIC_STREAM_REASONING_URL = "http://localhost:8103/llm/vertexai";
 const OPEN_MODEL_STREAM_REASONING_URL = "http://localhost:8104/llm/vertexai";
@@ -342,7 +342,7 @@ isolated function parseArgs(string args) returns map<json>|error {
 
 const GEMINI_STREAM_HTTP_ERROR_URL = "http://localhost:8097/llm/vertexai";
 const GEMINI_STREAM_MIDSTREAM_ERROR_URL = "http://localhost:8098/llm/vertexai";
-const GEMINI_STREAM_MALFORMED_URL = "http://localhost:8099/llm/vertexai";
+const GEMINI_STREAM_MALFORMED_URL = "http://localhost:8106/llm/vertexai";
 const GEMINI_STREAM_PARALLEL_TOOL_URL = "http://localhost:8100/llm/vertexai";
 const ANTHROPIC_STREAM_ERROR_EVENT_URL = "http://localhost:8101/llm/vertexai";
 const OPEN_MODEL_STREAM_USAGE_URL = "http://localhost:8102/llm/vertexai";

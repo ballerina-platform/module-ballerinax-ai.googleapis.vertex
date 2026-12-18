@@ -258,7 +258,7 @@ service /llm/vertexai on new http:Listener(8092) {
     }
 }
 
-// ── Mistral streaming (tool call) — port 8096 ──────────────────────────────
+// ── Mistral streaming (tool call) — port 8105 ──────────────────────────────
 // Tool id/name arrive on the first delta; arguments fragment across
 // subsequent deltas, all keyed by the same tool_calls[].index.
 final json MISTRAL_TOOL_START_CHUNK = {
@@ -284,7 +284,7 @@ final json MISTRAL_TOOL_FINAL_CHUNK = {
     "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
 };
 
-service /llm/vertexai on new http:Listener(8096) {
+service /llm/vertexai on new http:Listener(8105) {
     resource function post v1/projects/[string projectId]/locations/[string location]/publishers/mistralai/models/[string modelId](
             @http:Header {name: "Authorization"} string authHeader,
             @http:Payload json payload) returns stream<http:SseEvent, error?> {
@@ -475,8 +475,8 @@ service /llm/vertexai on new http:Listener(8098) {
     }
 }
 
-// ── Gemini: malformed frame mid-stream — port 8099 ─────────────────────────
-service /llm/vertexai on new http:Listener(8099) {
+// ── Gemini: malformed frame mid-stream — port 8106 ─────────────────────────
+service /llm/vertexai on new http:Listener(8106) {
     resource function post v1/projects/[string projectId]/locations/[string location]/publishers/google/models/[string modelId](
             @http:Payload json _payload) returns stream<http:SseEvent, error?> {
         return toSseStream([GEMINI_TEXT_CHUNK_1.toJsonString(), "{not-json"]);
