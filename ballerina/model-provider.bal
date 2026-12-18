@@ -250,15 +250,12 @@ public isolated distinct client class ModelProvider {
             span.addTools(tools);
         }
 
-        map<string> headers = {"Content-Type": "application/json"};
-        if self.auth is ServiceAccountConfig {
-            string|ai:Error accessToken = self.getAccessToken();
-            if accessToken is ai:Error {
-                span.close(accessToken);
-                return accessToken;
-            }
-            headers["Authorization"] = string `Bearer ${accessToken}`;
+        map<string> & readonly|ai:Error authHeaders = self.authProvider.getHeaders();
+        if authHeaders is ai:Error {
+            span.close(authHeaders);
+            return authHeaders;
         }
+        map<string> headers = buildRequestHeaders(authHeaders);
 
         stream<ai:ChatMessageChunk, ai:Error?>|ai:Error result;
         if self.publisher == ANTHROPIC {
