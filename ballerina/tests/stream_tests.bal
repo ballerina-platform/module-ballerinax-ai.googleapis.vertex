@@ -475,3 +475,86 @@ function testGenerateStreamCloseReleasesTheStream() returns error? {
 
     check fragments.close();
 }
+
+const GEMINI_STREAM_TRUNCATED_URL = "http://localhost:8107/llm/vertexai";
+const ANTHROPIC_STREAM_TRUNCATED_URL = "http://localhost:8108/llm/vertexai";
+const MISTRAL_STREAM_TRUNCATED_URL = "http://localhost:8109/llm/vertexai";
+const MISTRAL_STREAM_NO_DONE_URL = "http://localhost:8110/llm/vertexai";
+
+// Reads a chunk stream to its end, keeping the text that arrived before an error so the
+// tests can show the caller got the partial answer and then the failure.
+function readUntilEnd(stream<ai:ChatMessageChunk, ai:Error?> chunks) returns [string, ai:Error?] {
+    string text = "";
+    while true {
+        record {|ai:ChatMessageChunk value;|}|ai:Error? next = chunks.next();
+        if next is () || next is ai:Error {
+            return [text, next];
+        }
+        text += next.value.content ?: "";
+    }
+}
+
+function assertTruncatedStreamFails(string modelType, string url) returns error? {
+    ModelProvider p = check new (TEST_AUTH, PROJECT_ID, modelType, LOCATION, url);
+    stream<ai:ChatMessageChunk, ai:Error?> chunks = check p->chatAsStream([{role: ai:USER, content: "Say hello"}]);
+    var [text, end] = readUntilEnd(chunks);
+
+    test:assertEquals(text, "Hello", "the chunks that arrived before the cut must still reach the caller");
+    test:assertTrue(end is ai:LlmConnectionError,
+            "a stream that ends before the model's end signal must fail with LlmConnectionError");
+    if end is ai:Error {
+        test:assertTrue(end.message().includes("ended before the response was complete"), end.message());
+    }
+    record {|ai:ChatMessageChunk value;|}|ai:Error? afterEnd = chunks.next();
+    test:assertTrue(afterEnd is (), "the stream must stay ended after the failure");
+}
+
+// A connection that drops mid-answer must not look like a complete, shorter answer.
+@test:Config
+function testGeminiChatStreamFailsWhenCutOffBeforeFinish() returns error? {
+    check assertTruncatedStreamFails(GEMINI_2_0_FLASH, GEMINI_STREAM_TRUNCATED_URL);
+}
+
+@test:Config
+function testAnthropicChatStreamFailsWhenCutOffBeforeFinish() returns error? {
+    check assertTruncatedStreamFails("anthropic/claude-test-model", ANTHROPIC_STREAM_TRUNCATED_URL);
+}
+
+@test:Config
+function testOpenAiCompatChatStreamFailsWhenCutOffBeforeFinish() returns error? {
+    check assertTruncatedStreamFails("mistralai/mistral-test-model", MISTRAL_STREAM_TRUNCATED_URL);
+}
+
+// generateAsStream sits on top of chatAsStream, so the cut must surface there too.
+@test:Config
+function testGenerateStreamFailsWhenCutOffBeforeFinish() returns error? {
+    ModelProvider p = check new (TEST_AUTH, PROJECT_ID, GEMINI_2_0_FLASH, LOCATION, GEMINI_STREAM_TRUNCATED_URL);
+    stream<string, ai:Error?> fragments = check p->generateAsStream(`Say hello`);
+    string text = "";
+    ai:Error? end = ();
+    while true {
+        record {|string value;|}|ai:Error? next = fragments.next();
+        if next is () {
+            break;
+        }
+        if next is ai:Error {
+            end = next;
+            break;
+        }
+        text += next.value;
+    }
+    test:assertEquals(text, "Hello");
+    test:assertTrue(end is ai:LlmConnectionError, "generateAsStream must fail on a cut-off stream");
+}
+
+// The finish reason is the completion signal; a missing `[DONE]` after it is not an error.
+@test:Config
+function testOpenAiCompatChatStreamCompletesWithoutDoneSentinel() returns error? {
+    ModelProvider p = check new (TEST_AUTH, PROJECT_ID, "mistralai/mistral-test-model", LOCATION,
+        MISTRAL_STREAM_NO_DONE_URL);
+    stream<ai:ChatMessageChunk, ai:Error?> chunks = check p->chatAsStream([{role: ai:USER, content: "Say hello"}]);
+    StreamResult result = check collectStream(chunks);
+
+    test:assertEquals(result.text, "Hello, world!");
+    test:assertEquals(result.finishReason, ai:STOP);
+}

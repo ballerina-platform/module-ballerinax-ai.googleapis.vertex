@@ -17,6 +17,7 @@
 import ballerina/ai;
 import ballerina/ai.observe;
 import ballerina/http;
+import ballerina/log;
 import ballerina/jballerina.java;
 
 const DEFAULT_MAX_TOKEN_COUNT = 4096;
@@ -492,7 +493,9 @@ public isolated distinct client class ModelProvider {
 # `VertexAiResponse` and mapped via `toAiChunkGemini`, which returns `()` for an event
 # that carries nothing for the caller (e.g. a candidate with no text, tool call, or finish
 # reason); blank lines are skipped and the chat span is closed once the stream is done.
-# Gemini has no `[DONE]` sentinel - the stream simply closes when generation finishes.
+# Gemini has no `[DONE]` sentinel - the stream simply closes when generation finishes. The
+# chunk carrying a `finishReason` marks the answer complete; if the stream closes before
+# one arrives, the connection dropped mid-answer and it ends with an `ai:LlmConnectionError`.
 #
 # A frame that cannot be parsed is reported as an error rather than skipped: Vertex emits
 # `{"error": {...}}` mid-stream when a generation is cut short, and skipping it would end
@@ -508,6 +511,7 @@ class GeminiChunkIterator {
     private stream<http:SseEvent, error?> sseStream;
     private observe:ChatSpan span;
     private boolean done = false;
+    private boolean completed = false;
     private int nextToolCallIndex = 0;
 
     isolated function init(stream<http:SseEvent, error?> sseStream, observe:ChatSpan span) {
@@ -522,10 +526,10 @@ class GeminiChunkIterator {
         while true {
             record {|http:SseEvent value;|}|error? event = self.sseStream.next();
             if event is () {
-                return self.finish();
+                return self.endOfTransport();
             }
             if event is error {
-                return self.failStream(error ai:LlmConnectionError("Error while reading the model stream", event));
+                return self.readFailure(event);
             }
             string? data = event.value.data;
             if data is () {
@@ -551,6 +555,9 @@ class GeminiChunkIterator {
                         "Unexpected chunk shape received from the model", wireChunk));
             }
             self.recordUsage(wireChunk);
+            if hasGeminiFinishReason(wireChunk) {
+                self.markCompleted();
+            }
             var [chunk, nextIndex] = toAiChunkGemini(wireChunk, self.getNextToolCallIndex());
             self.setNextToolCallIndex(nextIndex);
             if chunk is () {
@@ -589,6 +596,38 @@ class GeminiChunkIterator {
             if completionTokens is int {
                 self.span.addOutputTokenCount(completionTokens);
             }
+        }
+    }
+
+    // The transport ended. That is a clean finish only once the model has signalled the end of
+    // its answer; otherwise the connection dropped mid-answer and what arrived is truncated.
+    private isolated function endOfTransport() returns ai:Error? {
+        if self.isCompleted() {
+            return self.finish();
+        }
+        return self.failStream(error ai:LlmConnectionError("Model stream ended before the response was complete"));
+    }
+
+    // A read failure after the model signalled completion loses nothing the caller needs, so it
+    // is logged and the stream ends normally; before that point it fails the stream.
+    private isolated function readFailure(error cause) returns ai:Error? {
+        ai:Error err = error ai:LlmConnectionError("Error while reading the model stream", cause);
+        if self.isCompleted() {
+            log:printWarn("Failed to read the end of a completed model stream", err);
+            return self.finish();
+        }
+        return self.failStream(err);
+    }
+
+    private isolated function markCompleted() {
+        lock {
+            self.completed = true;
+        }
+    }
+
+    private isolated function isCompleted() returns boolean {
+        lock {
+            return self.completed;
         }
     }
 
@@ -641,8 +680,9 @@ class GeminiChunkIterator {
 # and `message_delta` carry the message id and token usage respectively; since neither
 # field exists on `ai:ChatMessageChunk`, they are read off the raw event here and pushed
 # onto the span directly, and the captured id is stamped onto every subsequent chunk. The
-# stream ends on `message_stop` or when the underlying SSE stream closes, and the chat span
-# is closed once it does.
+# stream ends on `message_stop`, or when the underlying SSE stream closes after the
+# `message_delta` carrying the stop reason; a stream that closes before that ends with an
+# `ai:LlmConnectionError`. The chat span is closed once the stream ends.
 #
 # An `error` event carries the failure Anthropic reports mid-stream (an overload, an
 # aborted generation); its `type` and `message` are surfaced so an overload is
@@ -652,6 +692,7 @@ class AnthropicChunkIterator {
     private stream<http:SseEvent, error?> sseStream;
     private observe:ChatSpan span;
     private boolean done = false;
+    private boolean completed = false;
     private string? responseId = ();
 
     isolated function init(stream<http:SseEvent, error?> sseStream, observe:ChatSpan span) {
@@ -666,10 +707,10 @@ class AnthropicChunkIterator {
         while true {
             record {|http:SseEvent value;|}|error? event = self.sseStream.next();
             if event is () {
-                return self.finish();
+                return self.endOfTransport();
             }
             if event is error {
-                return self.failStream(error ai:LlmConnectionError("Error while reading the model stream", event));
+                return self.readFailure(event);
             }
             string? data = event.value.data;
             if data is () {
@@ -699,6 +740,9 @@ class AnthropicChunkIterator {
             }
             if wireEvent.'type == "message_delta" {
                 self.recordOutputTokens(wireEvent);
+                if wireEvent.delta?.stop_reason is string {
+                    self.markCompleted();
+                }
             }
             ai:ChatMessageChunk? chunk = toAiChunkAnthropicEvent(wireEvent);
             if chunk is ai:ChatMessageChunk {
@@ -747,6 +791,38 @@ class AnthropicChunkIterator {
         int? completionTokens = event.usage?.output_tokens;
         if completionTokens is int {
             self.span.addOutputTokenCount(completionTokens);
+        }
+    }
+
+    // The transport ended. That is a clean finish only once the model has signalled the end of
+    // its answer; otherwise the connection dropped mid-answer and what arrived is truncated.
+    private isolated function endOfTransport() returns ai:Error? {
+        if self.isCompleted() {
+            return self.finish();
+        }
+        return self.failStream(error ai:LlmConnectionError("Model stream ended before the response was complete"));
+    }
+
+    // A read failure after the model signalled completion loses nothing the caller needs, so it
+    // is logged and the stream ends normally; before that point it fails the stream.
+    private isolated function readFailure(error cause) returns ai:Error? {
+        ai:Error err = error ai:LlmConnectionError("Error while reading the model stream", cause);
+        if self.isCompleted() {
+            log:printWarn("Failed to read the end of a completed model stream", err);
+            return self.finish();
+        }
+        return self.failStream(err);
+    }
+
+    private isolated function markCompleted() {
+        lock {
+            self.completed = true;
+        }
+    }
+
+    private isolated function isCompleted() returns boolean {
+        lock {
+            return self.completed;
         }
     }
 
@@ -799,7 +875,8 @@ class AnthropicChunkIterator {
 # endpoint) into a stream of normalized `ai:ChatMessageChunk` values. Each `data:` line is
 # parsed into the wire chunk and mapped via `toAiChunkOpenAiCompat`, which returns `()` for
 # a chunk that carries nothing for the caller; the terminating `[DONE]` sentinel ends the
-# stream, blank lines are skipped, and the chat span is closed once done.
+# stream, blank lines are skipped, and the chat span is closed once done. A stream that
+# closes before any choice carries a finish reason ends with an `ai:LlmConnectionError`.
 #
 # A frame that cannot be parsed is reported as an error rather than skipped, so a
 # generation cut short mid-stream never reaches the caller as a clean, truncated answer.
@@ -807,6 +884,7 @@ class OpenAiCompatChunkIterator {
     private stream<http:SseEvent, error?> sseStream;
     private observe:ChatSpan span;
     private boolean done = false;
+    private boolean completed = false;
 
     isolated function init(stream<http:SseEvent, error?> sseStream, observe:ChatSpan span) {
         self.sseStream = sseStream;
@@ -820,10 +898,10 @@ class OpenAiCompatChunkIterator {
         while true {
             record {|http:SseEvent value;|}|error? event = self.sseStream.next();
             if event is () {
-                return self.finish();
+                return self.endOfTransport();
             }
             if event is error {
-                return self.failStream(error ai:LlmConnectionError("Error while reading the model stream", event));
+                return self.readFailure(event);
             }
             string? data = event.value.data;
             if data is () {
@@ -852,6 +930,9 @@ class OpenAiCompatChunkIterator {
                         "Unexpected chunk shape received from the model", wireChunk));
             }
             self.recordUsage(wireChunk);
+            if hasOpenAiCompatFinishReason(wireChunk) {
+                self.markCompleted();
+            }
             ai:ChatMessageChunk? chunk = toAiChunkOpenAiCompat(wireChunk);
             if chunk is () {
                 continue;
@@ -891,6 +972,38 @@ class OpenAiCompatChunkIterator {
             if completionTokens is int {
                 self.span.addOutputTokenCount(completionTokens);
             }
+        }
+    }
+
+    // The transport ended. That is a clean finish only once the model has signalled the end of
+    // its answer; otherwise the connection dropped mid-answer and what arrived is truncated.
+    private isolated function endOfTransport() returns ai:Error? {
+        if self.isCompleted() {
+            return self.finish();
+        }
+        return self.failStream(error ai:LlmConnectionError("Model stream ended before the response was complete"));
+    }
+
+    // A read failure after the model signalled completion loses nothing the caller needs, so it
+    // is logged and the stream ends normally; before that point it fails the stream.
+    private isolated function readFailure(error cause) returns ai:Error? {
+        ai:Error err = error ai:LlmConnectionError("Error while reading the model stream", cause);
+        if self.isCompleted() {
+            log:printWarn("Failed to read the end of a completed model stream", err);
+            return self.finish();
+        }
+        return self.failStream(err);
+    }
+
+    private isolated function markCompleted() {
+        lock {
+            self.completed = true;
+        }
+    }
+
+    private isolated function isCompleted() returns boolean {
+        lock {
+            return self.completed;
         }
     }
 
@@ -942,4 +1055,32 @@ isolated function recordChunkOnSpan(observe:ChatSpan span, ai:ChatMessageChunk c
         span.addFinishReason(finishReason);
         span.addOutputType(observe:TEXT);
     }
+}
+
+# Returns whether a Gemini stream chunk carries a finish reason, which is the model's signal
+# that the answer is complete.
+#
+# + chunk - The wire chunk
+# + return - `true` if any candidate in the chunk has a finish reason
+isolated function hasGeminiFinishReason(VertexAiResponse chunk) returns boolean {
+    foreach VertexAiCandidate candidate in chunk.candidates ?: [] {
+        if candidate.finishReason is string {
+            return true;
+        }
+    }
+    return false;
+}
+
+# Returns whether an OpenAI-compatible stream chunk carries a finish reason, which is the
+# model's signal that the answer is complete (the `[DONE]` sentinel may still follow).
+#
+# + chunk - The wire chunk
+# + return - `true` if any choice in the chunk has a finish reason
+isolated function hasOpenAiCompatFinishReason(MistralStreamChunk chunk) returns boolean {
+    foreach MistralStreamChoice choice in chunk.choices ?: [] {
+        if choice?.finish_reason is string {
+            return true;
+        }
+    }
+    return false;
 }

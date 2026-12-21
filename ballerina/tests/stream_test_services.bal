@@ -554,3 +554,47 @@ service /llm/vertexai on new http:Listener(8102) {
         ]);
     }
 }
+
+// ── Streams cut off before the model's end signal — ports 8107-8109 ─────────
+// Each stream delivers part of an answer and then closes cleanly, without the finish
+// reason (Gemini, OpenAI-compatible) or `message_delta`/`message_stop` (Anthropic) that
+// marks the answer complete. This is what a dropped connection looks like.
+service /llm/vertexai on new http:Listener(8107) {
+    resource function post v1/projects/[string projectId]/locations/[string location]/publishers/google/models/[string modelId](
+            @http:Payload json _payload) returns stream<http:SseEvent, error?> {
+        return toSseStream([GEMINI_TEXT_CHUNK_1.toJsonString()]);
+    }
+}
+
+service /llm/vertexai on new http:Listener(8108) {
+    resource function post v1/projects/[string projectId]/locations/[string location]/publishers/anthropic/models/[string modelId](
+            @http:Payload json _payload) returns stream<http:SseEvent, error?> {
+        return toSseStream([
+            ANTH_TEXT_MSG_START.toJsonString(),
+            ANTH_TEXT_BLOCK_START.toJsonString(),
+            ANTH_TEXT_DELTA_1.toJsonString()
+        ]);
+    }
+}
+
+service /llm/vertexai on new http:Listener(8109) {
+    resource function post v1/projects/[string projectId]/locations/[string location]/publishers/mistralai/models/[string modelId](
+            @http:Payload json _payload) returns stream<http:SseEvent, error?> {
+        return toSseStream([MISTRAL_TEXT_ROLE_CHUNK.toJsonString(), MISTRAL_TEXT_CHUNK_1.toJsonString()]);
+    }
+}
+
+// ── OpenAI-compatible: finish reason, then close without `[DONE]` — port 8110 ──
+// The finish reason already marks the answer complete, so a missing `[DONE]` must not turn
+// a whole answer into an error.
+service /llm/vertexai on new http:Listener(8110) {
+    resource function post v1/projects/[string projectId]/locations/[string location]/publishers/mistralai/models/[string modelId](
+            @http:Payload json _payload) returns stream<http:SseEvent, error?> {
+        return toSseStream([
+            MISTRAL_TEXT_ROLE_CHUNK.toJsonString(),
+            MISTRAL_TEXT_CHUNK_1.toJsonString(),
+            MISTRAL_TEXT_CHUNK_2.toJsonString(),
+            MISTRAL_TEXT_CHUNK_FINAL.toJsonString()
+        ]);
+    }
+}
