@@ -16,8 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Increased the default `maxTokens` for `ModelProvider` from 512 to 4096.
+- Requires Ballerina 2201.14.0 (Java 25) and `ballerina/ai` 1.19.0. Users on earlier distributions keep resolving 1.1.0.
 
 ### Fixed
 - `generate()` returns the error when a service account access token cannot be obtained, instead of sending the request without a token.
+- Tool calling with Gemini 3 models: the thought signature Gemini attaches to a function call is now sent back with it. Before, every request after a tool call was rejected with HTTP 400.
+- Parallel tool calls with Gemini models: the results of a turn's function calls are now sent together in one message. Before, each result went as its own message and Vertex AI rejected the request with HTTP 400.
 
 [Unreleased]: https://github.com/ballerina-platform/module-ballerinax-ai.googleapis.vertex/compare/v1.0.0...HEAD
