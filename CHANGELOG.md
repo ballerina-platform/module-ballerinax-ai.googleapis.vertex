@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Increased the default `maxTokens` for `ModelProvider` from 512 to 4096.
-- Requires Ballerina 2201.14.0 (Java 25) and `ballerina/ai` 1.19.0. Users on earlier distributions keep resolving 1.1.0.
+- Requires Ballerina 2201.14.0 (Java 25) and `ballerina/ai` 1.20.0. Users on earlier distributions keep resolving 1.1.0.
 
 ### Fixed
 - `generate()` returns the error when a service account access token cannot be obtained, instead of sending the request without a token.
