@@ -49,11 +49,28 @@ isolated function buildOpenModelsPath(string projectId, string location) returns
     return string `/v1beta1/projects/${projectId}/locations/${location}/endpoints/openapi/chat/completions`;
 }
 
+isolated function buildStreamPath(string projectId, string location,
+        string modelType, string publisher) returns string {
+    // Google Gemini → :streamGenerateContent (needs ?alt=sse, added by the caller)
+    // Anthropic / Mistral on Vertex → :streamRawPredict
+    string suffix = publisher == ANTHROPIC || publisher == MISTRAL
+        ? ":streamRawPredict" : ":streamGenerateContent";
+    return string `/v1/projects/${projectId}/locations/${location}/publishers/${publisher}/models/${modelType}${suffix}`;
+}
+
 # Returns true when the publisher routes to the OpenAI-compatible open-models endpoint.
 # Covers Meta, DeepSeek, Qwen, Kimi, and MiniMax hosted on Vertex AI Model Garden.
 isolated function isOpenModelPublisher(string publisher) returns boolean {
     return publisher == META || publisher == DEEPSEEK_AI ||
         publisher == QWEN || publisher == KIMI || publisher == MINIMAX || publisher == OPENAI;
+}
+
+# Whether a Gemini model thinks by default (and hence accepts `includeThoughts`). Vertex
+# rejects `includeThoughts` with HTTP 400 when thinking is disabled, which is the case for
+# Gemini 1.x/2.0 models and for Flash-Lite models (thinking off by default).
+isolated function supportsGeminiThinking(string modelType) returns boolean {
+    return modelType.startsWith("gemini-") && !modelType.startsWith("gemini-1.")
+        && !modelType.startsWith("gemini-2.0") && !modelType.includes("flash-lite");
 }
 
 isolated function buildEmbedContentPath(string projectId, string location, string modelType) returns string {
@@ -77,7 +94,10 @@ isolated function convertMessagesToVertexAiContents(ai:ChatMessage[]|ai:ChatUser
         return [contents, ()];
     }
 
-    foreach ai:ChatMessage message in messages {
+    int index = 0;
+    while index < messages.length() {
+        ai:ChatMessage message = messages[index];
+        index += 1;
         if message is ai:ChatSystemMessage {
             // Vertex AI system instructions go into the top-level systemInstruction field.
             // Accumulate parts from all system messages into a single instruction block.
@@ -87,26 +107,12 @@ isolated function convertMessagesToVertexAiContents(ai:ChatMessage[]|ai:ChatUser
             string text = check getChatMessageStringContent(message.content);
             contents.push({role: "user", parts: [{text}]});
         } else if message is ai:ChatAssistantMessage {
-            VertexAiContent assistantContent = check buildVertexAiAssistantContent(message);
-            contents.push(assistantContent);
+            // Consumes the tool results that follow, and any continuation of the same parallel
+            // batch, so the whole exchange lands in the two content entries Gemini expects.
+            index = check appendAssistantTurn(messages, index - 1, contents);
         } else if message is ai:ChatFunctionMessage {
-            // Function results go into a user-role message with functionResponse parts
-            map<json> responseBody = {};
-            string? msgContent = message.content;
-            if msgContent is string {
-                // Wrap plain string content in a map<json> for functionResponse
-                responseBody["output"] = msgContent;
-            }
-            VertexAiContent functionResponseContent = {
-                role: "user",
-                parts: [{
-                    functionResponse: {
-                        name: message.name,
-                        response: responseBody
-                    }
-                }]
-            };
-            contents.push(functionResponseContent);
+            // A result with no assistant turn before it in this request.
+            contents.push({role: "user", parts: [functionResponsePart(message)]});
         }
     }
 
@@ -114,35 +120,111 @@ isolated function convertMessagesToVertexAiContents(ai:ChatMessage[]|ai:ChatUser
     return [contents, systemInstruction];
 }
 
-isolated function buildVertexAiAssistantContent(ai:ChatAssistantMessage message)
-        returns VertexAiContent|ai:Error {
-    VertexAiPart[] parts = [];
-
-    ai:FunctionCall[]? toolCalls = message.toolCalls;
-    if toolCalls is ai:FunctionCall[] && toolCalls.length() > 0 {
-        foreach ai:FunctionCall toolCall in toolCalls {
-            parts.push({
-                functionCall: {
-                    name: toolCall.name,
-                    args: toolCall.arguments ?: {}
-                }
-            });
-        }
+# Rebuilds one model turn, starting from the assistant message at `startIndex`, and appends
+# it, with the tool results that answer it, to `contents`.
+#
+# Gemini returns all parallel calls of a turn as one model message and signs only the first
+# call; the signature covers the turn. The agent runtime replays the turn as one assistant
+# message per call, so the later calls are folded back in (Gemini rejects them on their own),
+# and all the results go into a single `user` message with one `functionResponse` part per
+# call (Gemini rejects a request where the counts differ).
+#
+# + messages - The full message list
+# + startIndex - Index of the assistant message opening the turn
+# + contents - The contents being assembled; the model turn and its results are appended
+# + return - The index of the first message not consumed, or an error for an empty message
+isolated function appendAssistantTurn(ai:ChatMessage[] messages, int startIndex, VertexAiContent[] contents)
+        returns int|ai:Error {
+    ai:ChatMessage message = messages[startIndex];
+    VertexAiPart[] parts = message is ai:ChatAssistantMessage ? assistantParts(message) : [];
+    if parts.length() == 0 {
+        return error ai:Error("Assistant message has neither content nor tool calls");
     }
+    VertexAiPart[] resultParts = [];
+    int next = startIndex + 1;
+    while next < messages.length() {
+        ai:ChatMessage following = messages[next];
+        if following is ai:ChatFunctionMessage {
+            resultParts.push(functionResponsePart(following));
+        } else if following is ai:ChatAssistantMessage && continuesToolCallBatch(following) {
+            parts.push(...assistantParts(following));
+        } else {
+            break;
+        }
+        next += 1;
+    }
+    contents.push({role: "model", parts});
+    if resultParts.length() > 0 {
+        contents.push({role: "user", parts: resultParts});
+    }
+    return next;
+}
 
+# Builds the `model` parts for an assistant message: one `functionCall` part per tool call,
+# each carrying back the thought signature packed onto its id, then its text.
+#
+# + message - The assistant message to convert
+# + return - The parts, empty when the message carries neither content nor tool calls
+isolated function assistantParts(ai:ChatAssistantMessage message) returns VertexAiPart[] {
+    VertexAiPart[] parts = [];
+    foreach ai:FunctionCall toolCall in message.toolCalls ?: [] {
+        VertexAiFunctionCall call = {name: toolCall.name, args: toolCall.arguments ?: {}};
+        // The signature belongs on the part, and only Gemini's own id may go back on the wire.
+        ToolCallId toolCallId = unpackToolCallId(toolCall.id);
+        string? id = toolCallId.id;
+        if id is string {
+            call.id = id;
+        }
+        VertexAiPart part = {functionCall: call};
+        string? signature = toolCallId.signature;
+        if signature is string {
+            part.thoughtSignature = signature;
+        }
+        parts.push(part);
+    }
     string? content = message.content;
     if content is string && content.length() > 0 {
         parts.push({text: content});
     }
+    return parts;
+}
 
-    if parts.length() == 0 {
-        return error ai:Error("Assistant message has neither content nor tool calls");
+# Builds the `functionResponse` part for a tool-result message.
+#
+# + message - The tool-result message
+# + return - The part, echoing back only Gemini's own call id
+isolated function functionResponsePart(ai:ChatFunctionMessage message) returns VertexAiPart {
+    map<json> responseBody = {};
+    string? msgContent = message.content;
+    if msgContent is string {
+        // Wrap plain string content in a map<json> for functionResponse
+        responseBody["output"] = msgContent;
     }
-
-    return {role: "model", parts};
+    VertexAiFunctionResponse functionResponse = {name: message.name, response: responseBody};
+    // The agent copies the tool-call id onto the result, so it may carry a packed signature.
+    string? id = unpackToolCallId(message.id).id;
+    if id is string {
+        functionResponse.id = id;
+    }
+    return {functionResponse};
 }
 
 // ── Response parsing ──────────────────────────────────────────────────────────
+
+# Describes an empty Vertex AI candidate, folding in the `finishReason` when the model
+# supplied one. A part-less candidate almost always means the generation was cut short
+# (`MAX_TOKENS`) or filtered (`SAFETY`, `PROHIBITED_CONTENT`), and that reason is the only
+# thing that tells the caller which it was.
+#
+# + candidate - The candidate that carried no usable content
+# + return - The error message to report
+isolated function buildEmptyCandidateMessage(VertexAiCandidate candidate) returns string {
+    string? finishReason = candidate.finishReason;
+    if finishReason is string {
+        return string `Empty response from the Vertex AI model (finishReason: ${finishReason})`;
+    }
+    return "Empty response from the Vertex AI model";
+}
 
 # Builds an ai:ChatAssistantMessage from the Vertex AI response.
 isolated function buildChatAssistantMessage(VertexAiResponse response) returns ai:ChatAssistantMessage|ai:Error {
@@ -154,9 +236,17 @@ isolated function buildChatAssistantMessage(VertexAiResponse response) returns a
     VertexAiCandidate candidate = candidates[0];
     VertexAiContent? candidateContent = candidate.content;
     if candidateContent is () {
-        return error ai:LlmInvalidResponseError("Empty response from the Vertex AI model");
+        return error ai:LlmInvalidResponseError(buildEmptyCandidateMessage(candidate));
     }
-    VertexAiPart[] parts = candidateContent.parts;
+    // A candidate can come back with no `parts` at all - observed on gemini-2.5-flash-lite
+    // when the candidate is empty or filtered. That is a failed generation, not an empty
+    // answer, and `generate()` already reports it as one; reporting it here too keeps
+    // `chat()` from handing back a silently blank assistant message.
+    VertexAiPart[]? candidateParts = candidateContent.parts;
+    if candidateParts is () || candidateParts.length() == 0 {
+        return error ai:LlmInvalidResponseError(buildEmptyCandidateMessage(candidate));
+    }
+    VertexAiPart[] parts = candidateParts;
 
     ai:FunctionCall[] functionCalls = [];
     string textAccumulator = "";
@@ -168,10 +258,15 @@ isolated function buildChatAssistantMessage(VertexAiResponse response) returns a
         }
         VertexAiFunctionCall? functionCall = part.functionCall;
         if functionCall is VertexAiFunctionCall {
-            functionCalls.push({
-                name: functionCall.name,
-                arguments: functionCall.args ?: {}
-            });
+            ai:FunctionCall call = {name: functionCall.name, arguments: functionCall.args ?: {}};
+            // Gemini 3 rejects a replay of this call without the signature it arrived with, and
+            // `ai:FunctionCall` has no field for one, so it rides on the id. In a parallel batch
+            // Gemini signs the first call, so the rest are marked as continuations of it.
+            string? id = packToolCallId(functionCall.id, part.thoughtSignature, functionCalls.length() > 0);
+            if id is string {
+                call.id = id;
+            }
+            functionCalls.push(call);
         }
     }
     string? textContent = textAccumulator.length() > 0 ? textAccumulator : ();
@@ -403,7 +498,7 @@ isolated function generateLlmResponse(http:Client vertexAiClient, AuthProvider a
         if candidates is VertexAiCandidate[] && candidates.length() > 0 {
             VertexAiContent? responseContent = candidates[0].content;
             if responseContent is VertexAiContent {
-                foreach VertexAiPart part in responseContent.parts {
+                foreach VertexAiPart part in responseContent.parts ?: [] {
                     VertexAiFunctionCall? fc = part.functionCall;
                     if fc is VertexAiFunctionCall && fc.name == GET_RESULTS_TOOL {
                         functionCallResult = fc;
@@ -619,10 +714,98 @@ isolated function convertMessageToJson(ai:ChatMessage[]|ai:ChatMessage messages)
     if messages is ai:ChatUserMessage|ai:ChatSystemMessage {
         return {role: messages.role, content: check getChatMessageStringContent(messages.content), name: messages.name};
     }
-    return messages;
+    // Packed tool-call ids carry Gemini thought signatures, several KB each, which a trace must not hold.
+    if messages is ai:ChatAssistantMessage {
+        return stripThoughtSignatures(messages);
+    }
+    ai:ChatFunctionMessage functionMessage = {role: messages.role, content: messages.content, name: messages.name};
+    string? id = unpackToolCallId(messages.id).id;
+    if id is string {
+        functionMessage.id = id;
+    }
+    return functionMessage;
 }
 
 // ── HTTP error helper ─────────────────────────────────────────────────────────
+
+# Opens a Server-Sent Event stream against a Vertex AI streaming endpoint.
+#
+# The POST binds to `http:Response` because the payload has to be read as an event stream
+# rather than data-bound, and that also switches off the client's status-code error
+# mapping - so the status is checked here. Without it Vertex AI's own message for an
+# expired token, a rate limit, a wrong model id, or a rejected parameter is discarded and
+# the caller is told only that the stream could not be opened.
+#
+# + vertexAiClient - The HTTP client for the Vertex AI endpoint
+# + path - The endpoint path to post to
+# + payload - The request payload
+# + headers - The request headers
+# + return - The SSE event stream, or an `ai:Error` describing the failure
+isolated function openSseStream(http:Client vertexAiClient, string path, map<json> payload,
+        map<string> headers) returns stream<http:SseEvent, error?>|ai:Error {
+    http:Response|error response = vertexAiClient->post(path, payload, headers);
+    if response is error {
+        return buildHttpError(response);
+    }
+    int statusCode = response.statusCode;
+    if statusCode < 200 || statusCode >= 300 {
+        string? detail = extractHttpErrorDetail(response);
+        string message = detail is string
+            ? string `Vertex AI rejected the streaming request with HTTP ${statusCode}: ${detail}`
+            : string `Vertex AI rejected the streaming request with HTTP ${statusCode}`;
+        return error ai:LlmConnectionError(message);
+    }
+    stream<http:SseEvent, error?>|error sseStream = response.getSseEventStream();
+    if sseStream is error {
+        return error ai:LlmConnectionError("Failed to open the SSE stream from the model", sseStream);
+    }
+    return sseStream;
+}
+
+# Pulls the human-readable detail out of a non-2xx streaming response, which carries the
+# usual Vertex AI `{"error": {"message": ...}}` body rather than an event stream.
+#
+# + response - The non-2xx response
+# + return - The failure detail, or `()` when the body carries none
+isolated function extractHttpErrorDetail(http:Response response) returns string? {
+    json|error payload = response.getJsonPayload();
+    if payload is error {
+        string|error text = response.getTextPayload();
+        if text is string && text.trim() != "" {
+            return text.trim();
+        }
+        return ();
+    }
+    string? frameMessage = extractStreamErrorFrame(payload);
+    if frameMessage is string {
+        return frameMessage;
+    }
+    return payload.toJsonString();
+}
+
+# Detects a Vertex AI `{"error": {...}}` frame in a streamed payload and returns its
+# message. Vertex emits such a frame mid-stream when a generation is cut short (quota
+# exhausted, token expiry, a safety abort), and it parses cleanly into the open wire
+# records - so it has to be recognised explicitly rather than left to `cloneWithType`.
+#
+# + payload - The parsed SSE `data` payload
+# + return - The error message, or `()` when the payload is not an error frame
+isolated function extractStreamErrorFrame(json payload) returns string? {
+    if payload !is map<json> {
+        return ();
+    }
+    json? failure = payload["error"];
+    if failure is () {
+        return ();
+    }
+    if failure is map<json> {
+        json? message = failure["message"];
+        if message is string {
+            return message;
+        }
+    }
+    return failure.toJsonString();
+}
 
 isolated function buildHttpError(error httpError) returns ai:LlmConnectionError {
     if httpError is http:ApplicationResponseError {
@@ -634,4 +817,122 @@ isolated function buildHttpError(error httpError) returns ai:LlmConnectionError 
     }
     return error ai:LlmConnectionError(
         string `Failed to connect to Vertex AI: ${httpError.message()}`, httpError);
+}
+
+// ── Thought signatures ────────────────────────────────────────────────────────
+// Ported from the ballerinax/ai.google.gemini connector, which solved the same problem.
+//
+// Gemini 3 returns a `thoughtSignature` covering a model turn and rejects a later request
+// that replays that turn's calls without it. Two things have to survive the round trip out
+// through `ai:ChatAssistantMessage` and back: the signature, and, for parallel calls where
+// Gemini signs only the first part, which calls belong to that same turn. `ai:FunctionCall`
+// is a closed record and the agent runtime rebuilds it from persisted JSON, so the call id is
+// the only value that survives `ai:Memory`; both travel appended to it and are split off
+// before anything reaches the wire or a span. The markers cannot occur in a call id or in a
+// signature (base64), and the signature marker goes last since only a signature may run to
+// the end.
+const THOUGHT_SIGNATURE_MARKER = "|thought-signature:";
+const BATCH_CONTINUATION_MARKER = "|thought-continuation";
+
+# A tool-call id as it travels through `ai:FunctionCall`.
+type ToolCallId record {|
+    # Gemini's own `functionCall.id`, or `()` when it sent none
+    string? id;
+    # The `thoughtSignature` Gemini returned on this call's part, or `()` when it sent none
+    string? signature;
+    # Whether this call continues the parallel batch opened by an earlier call
+    boolean continuesBatch;
+|};
+
+# Packs what Gemini needs back onto the id handed to the caller as `ai:FunctionCall.id`.
+#
+# + id - The `functionCall.id` Gemini returned, or `()` when it returned none
+# + signature - The `thoughtSignature` on this call's part, if any
+# + continuesBatch - Whether an earlier call in the same turn opened it
+# + return - The composite id, or `()` when there is nothing to carry and no id
+isolated function packToolCallId(string? id, string? signature, boolean continuesBatch) returns string? {
+    boolean signed = signature is string && signature.length() > 0;
+    if !continuesBatch && !signed {
+        return id;
+    }
+    string packed = id ?: "";
+    if continuesBatch {
+        packed += BATCH_CONTINUATION_MARKER;
+    }
+    if signed {
+        packed += string `${THOUGHT_SIGNATURE_MARKER}${<string>signature}`;
+    }
+    return packed;
+}
+
+# Splits a packed id back into Gemini's own id, the turn's signature, and whether the call
+# continues a parallel batch. An unmarked id is returned unchanged as a plain call id.
+#
+# + packed - The id from an `ai:FunctionCall`
+# + return - The decomposed id
+isolated function unpackToolCallId(string? packed) returns ToolCallId {
+    if packed is () {
+        return {id: (), signature: (), continuesBatch: false};
+    }
+    string remainder = packed;
+    string? signature = ();
+    int? signatureIdx = remainder.indexOf(THOUGHT_SIGNATURE_MARKER);
+    if signatureIdx is int {
+        string packedSignature = remainder.substring(signatureIdx + THOUGHT_SIGNATURE_MARKER.length());
+        signature = packedSignature.length() > 0 ? packedSignature : ();
+        remainder = remainder.substring(0, signatureIdx);
+    }
+    boolean continuesBatch = false;
+    int? continuationIdx = remainder.indexOf(BATCH_CONTINUATION_MARKER);
+    if continuationIdx is int {
+        continuesBatch = true;
+        remainder = remainder.substring(0, continuationIdx);
+    }
+    // An empty remainder means Gemini sent no id of its own; it must not be echoed back.
+    return {id: remainder.length() > 0 ? remainder : (), signature, continuesBatch};
+}
+
+# Reports whether an assistant message only continues a parallel tool-call batch, and so
+# must be folded back into the turn that opened it.
+#
+# + message - The assistant message to classify
+# + return - `true` when every tool call in it continues an earlier batch
+isolated function continuesToolCallBatch(ai:ChatAssistantMessage message) returns boolean {
+    ai:FunctionCall[]? toolCalls = message.toolCalls;
+    if toolCalls is () || toolCalls.length() == 0 {
+        return false;
+    }
+    foreach ai:FunctionCall toolCall in toolCalls {
+        if !unpackToolCallId(toolCall.id).continuesBatch {
+            return false;
+        }
+    }
+    return true;
+}
+
+# Returns the assistant message with any packed signature stripped from its tool-call ids.
+# Signatures are multi-kilobyte opaque blobs that would bury the arguments in a trace.
+#
+# + message - The assistant message about to be recorded
+# + return - An equivalent message carrying only Gemini's own call ids
+isolated function stripThoughtSignatures(ai:ChatAssistantMessage message) returns ai:ChatAssistantMessage {
+    ai:FunctionCall[]? toolCalls = message.toolCalls;
+    if toolCalls is () {
+        return message;
+    }
+    ai:FunctionCall[] stripped = [];
+    foreach ai:FunctionCall toolCall in toolCalls {
+        ai:FunctionCall call = {name: toolCall.name, arguments: toolCall.arguments};
+        string? id = unpackToolCallId(toolCall.id).id;
+        if id is string {
+            call.id = id;
+        }
+        stripped.push(call);
+    }
+    ai:ChatAssistantMessage result = {role: message.role, content: message.content, toolCalls: stripped};
+    string? name = message?.name;
+    if name is string {
+        result.name = name;
+    }
+    return result;
 }

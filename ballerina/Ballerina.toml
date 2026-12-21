@@ -1,6 +1,6 @@
 [package]
 authors = ["Ballerina"]
-distribution = "2201.12.0"
+distribution = "2201.14.0"
 keywords = ["Agent", "Model Provider", "Embedding Provider", "Vendor/Google", "Area/AI & Machine Learning", "Type/Embedding Provider", "Type/Model Provider", "Type/Connector", "Name/Vertex AI Model/Embedding Provider"]
 license = ["Apache-2.0"]
 icon = "icon.png"
@@ -9,10 +9,21 @@ org = "ballerinax"
 repository = "https://github.com/ballerina-platform/module-ballerinax-ai.googleapis.vertex"
 version = "1.1.0"
 
-[platform.java21]
+# TODO: Drop `repository = "local"` before merging.
+# The streaming API (`ai:ChatMessageChunk`, `ModelProvider.chatAsStream`,
+# `ModelProvider.generateAsStream`) arrives in `ballerina/ai` 1.20.0
+# (ballerina-platform/module-ballerina-ai#221), which isn't on Ballerina Central yet.
+# Once it is released, remove `repository = "local"` so 1.20.0 resolves from Central.
+[[dependency]]
+org = "ballerina"
+name = "ai"
+version = "1.20.0"
+repository = "local"
+
+[platform.java25]
 graalvmCompatible = true
 
-[[platform.java21.dependency]]
+[[platform.java25.dependency]]
 groupId = "io.ballerina.lib"
 artifactId = "ai.googleapis.vertex-native"
 version = "1.1.0"

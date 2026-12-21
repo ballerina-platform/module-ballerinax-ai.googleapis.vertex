@@ -125,7 +125,47 @@ Sentiment|error result = vertexModel->generate(
 );
 ```
 
-### Step 5: Use an embedding provider
+### Step 5: Stream a chat completion
+
+`chatAsStream` returns the response incrementally, as normalized `ai:ChatMessageChunk`
+values. It works across every supported publisher - Gemini, Anthropic, Mistral, and the
+open-models endpoint - each publisher's native event format is mapped onto the same shape.
+
+```ballerina
+stream<ai:ChatMessageChunk, ai:Error?> chunks =
+    check vertexModel->chatAsStream([{role: "user", content: "Write a haiku about Colombo"}]);
+
+check from ai:ChatMessageChunk chunk in chunks
+    do {
+        string? fragment = chunk.content;
+        if fragment is string {
+            io:print(fragment);
+        }
+    };
+```
+
+Closing the stream early releases the underlying HTTP connection:
+
+```ballerina
+check chunks.close();
+```
+
+### Step 6: Stream generated text
+
+`generateAsStream` streams just the answer text, skipping tool-call, reasoning and
+finish-only chunks. Structured types have no valid intermediate state, so it always
+yields `string` - use `generate` for structured types.
+
+```ballerina
+stream<string, ai:Error?> fragments = check vertexModel->generateAsStream(`Explain SSE in one paragraph`);
+
+check from string fragment in fragments
+    do {
+        io:print(fragment);
+    };
+```
+
+### Step 7: Use an embedding provider
 
 ```ballerina
 import ballerina/ai;
