@@ -584,7 +584,9 @@ isolated function toAiChunkGemini(VertexAiResponse w, int startToolCallIndex = 0
     string? contentFragment = contentAccumulator.length() > 0 ? contentAccumulator : ();
     string? reasoningFragment = reasoningAccumulator.length() > 0 ? reasoningAccumulator : ();
     ai:ToolCallChunk[]? toolCallsOut = toolCalls.length() > 0 ? toolCalls : ();
-    ai:FinishReason? finishReason = mapGeminiFinishReason(candidate.finishReason, toolCalls.length() > 0);
+    // Gemini can send a function call in one chunk and the STOP finish reason in a later one,
+    // so whether the answer called a tool is judged over the whole stream so far.
+    ai:FinishReason? finishReason = mapGeminiFinishReason(candidate.finishReason, nextToolCallIndex > 0);
     if contentFragment is () && reasoningFragment is () && toolCallsOut is () && finishReason is () {
         return [(), nextToolCallIndex];
     }

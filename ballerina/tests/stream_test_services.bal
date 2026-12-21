@@ -598,3 +598,25 @@ service /llm/vertexai on new http:Listener(8110) {
         ]);
     }
 }
+
+// ── Gemini: function call and finish reason in separate chunks — port 8111 ──
+// This is how the live model streams a tool call: the call arrives first, and a later
+// chunk with no parts carries `finishReason: STOP`.
+final json GEMINI_SPLIT_TOOL_CALL_CHUNK = {
+    "candidates": [{
+        "content": {"role": "model", "parts": [{"functionCall": {"name": "get_weather", "args": {"city": "Colombo"}}}]},
+        "index": 0
+    }],
+    "responseId": "gemini-stream-split-tool"
+};
+final json GEMINI_SPLIT_TOOL_FINISH_CHUNK = {
+    "candidates": [{"content": {"role": "model", "parts": [{"text": ""}]}, "finishReason": "STOP", "index": 0}],
+    "responseId": "gemini-stream-split-tool"
+};
+
+service /llm/vertexai on new http:Listener(8111) {
+    resource function post v1/projects/[string projectId]/locations/[string location]/publishers/google/models/[string modelId](
+            @http:Payload json _payload) returns stream<http:SseEvent, error?> {
+        return toSseStream([GEMINI_SPLIT_TOOL_CALL_CHUNK.toJsonString(), GEMINI_SPLIT_TOOL_FINISH_CHUNK.toJsonString()]);
+    }
+}

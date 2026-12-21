@@ -558,3 +558,45 @@ function testOpenAiCompatChatStreamCompletesWithoutDoneSentinel() returns error?
     test:assertEquals(result.text, "Hello, world!");
     test:assertEquals(result.finishReason, ai:STOP);
 }
+
+const GEMINI_STREAM_SPLIT_TOOL_URL = "http://localhost:8111/llm/vertexai";
+
+// The finish reason reports a tool call even when it arrives in a later chunk than the call.
+@test:Config
+function testGeminiChatStreamReportsToolCallsWhenFinishArrivesLater() returns error? {
+    ModelProvider p = check new (TEST_AUTH, PROJECT_ID, GEMINI_2_0_FLASH, LOCATION, GEMINI_STREAM_SPLIT_TOOL_URL);
+    stream<ai:ChatMessageChunk, ai:Error?> chunks = check p->chatAsStream(
+        [{role: ai:USER, content: "Weather in Colombo?"}], [WEATHER_TOOL]);
+    StreamResult result = check collectStream(chunks);
+
+    test:assertEquals(result.toolCalls.length(), 1);
+    test:assertEquals(result.finishReason, ai:TOOL_CALLS);
+}
+
+// Gemini rejects a request unless all results of one function-call turn come in a single
+// message with one functionResponse part per call.
+@test:Config
+function testParallelFunctionResultsShareOneGeminiMessage() returns error? {
+    ai:ChatMessage[] messages = [
+        {role: ai:USER, content: "Weather in London and Paris?"},
+        {role: ai:ASSISTANT, toolCalls: [
+            {name: "get_weather", arguments: {"city": "London"}},
+            {name: "get_weather", arguments: {"city": "Paris"}}
+        ]},
+        {role: "function", name: "get_weather", content: "11 degrees"},
+        {role: "function", name: "get_weather", content: "19 degrees"},
+        {role: ai:ASSISTANT, content: "London is 11, Paris is 19."},
+        {role: ai:USER, content: "And Rome?"},
+        {role: ai:ASSISTANT, toolCalls: [{name: "get_weather", arguments: {"city": "Rome"}}]},
+        {role: "function", name: "get_weather", content: "24 degrees"}
+    ];
+    var [contents, _] = check convertMessagesToVertexAiContents(messages);
+
+    test:assertEquals(contents.length(), 7, "the two London/Paris results must be merged into one message");
+    VertexAiPart[] parallel = contents[2].parts ?: [];
+    test:assertEquals(contents[2].role, "user");
+    test:assertEquals(parallel.length(), 2);
+    test:assertEquals(parallel[0].functionResponse?.response, {"output": "11 degrees"});
+    test:assertEquals(parallel[1].functionResponse?.response, {"output": "19 degrees"});
+    test:assertEquals((contents[6].parts ?: []).length(), 1, "a later single result stays on its own");
+}

@@ -114,21 +114,33 @@ isolated function convertMessagesToVertexAiContents(ai:ChatMessage[]|ai:ChatUser
                 // Wrap plain string content in a map<json> for functionResponse
                 responseBody["output"] = msgContent;
             }
-            VertexAiContent functionResponseContent = {
-                role: "user",
-                parts: [{
-                    functionResponse: {
-                        name: message.name,
-                        response: responseBody
-                    }
-                }]
-            };
-            contents.push(functionResponseContent);
+            VertexAiPart responsePart = {functionResponse: {name: message.name, response: responseBody}};
+            // Gemini needs every result of one function-call turn in a single message, with as
+            // many functionResponse parts as the turn had calls, so consecutive results are merged.
+            VertexAiContent? previous = contents.length() > 0 ? contents[contents.length() - 1] : ();
+            if previous is VertexAiContent && isFunctionResponseContent(previous) {
+                (previous.parts ?: []).push(responsePart);
+            } else {
+                contents.push({role: "user", parts: [responsePart]});
+            }
         }
     }
 
     VertexAiSystemInstruction? systemInstruction = systemParts.length() > 0 ? {parts: systemParts} : ();
     return [contents, systemInstruction];
+}
+
+isolated function isFunctionResponseContent(VertexAiContent content) returns boolean {
+    VertexAiPart[] parts = content.parts ?: [];
+    if content.role != "user" || parts.length() == 0 {
+        return false;
+    }
+    foreach VertexAiPart part in parts {
+        if part.functionResponse is () {
+            return false;
+        }
+    }
+    return true;
 }
 
 isolated function buildVertexAiAssistantContent(ai:ChatAssistantMessage message)
