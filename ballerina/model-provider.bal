@@ -18,6 +18,7 @@ import ballerina/ai;
 import ballerina/ai.observe;
 import ballerina/http;
 import ballerina/log;
+import ballerina/observe as tracing;
 import ballerina/jballerina.java;
 
 const DEFAULT_MAX_TOKEN_COUNT = 4096;
@@ -227,6 +228,10 @@ public isolated distinct client class ModelProvider {
     # Sends a streaming chat request to the model. The request is routed to the correct
     # publisher-specific streaming endpoint and wire format.
     #
+    # The returned stream holds the HTTP connection to the model and the observability span open
+    # until it is read to the end or closed. Call `close()` on the stream when you stop reading it
+    # early, or the connection and the span stay open.
+    #
     # + messages - List of chat messages or a single user message
     # + tools - Tool definitions to be used for tool calling
     # + stop - Stop sequence to stop the completion
@@ -234,63 +239,124 @@ public isolated distinct client class ModelProvider {
     isolated remote function chatAsStream(ai:ChatMessage[]|ai:ChatUserMessage messages,
             ai:ChatCompletionFunctions[] tools = [], string? stop = ())
             returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
+        StreamRequest|ai:Error request = self.buildStreamRequest(messages, tools, stop);
+        json|ai:Error inputMessages = convertMessageToJson(messages);
+        // The span stays open while the stream is read, so it's started on a separate strand.
+        // Started on the caller's strand, it would still be the strand's current span when this
+        // method returns, and the caller's later spans would be nested under it.
+        future<stream<ai:ChatMessageChunk, ai:Error?>|ai:Error> opened = start self.openChatStream(
+                request is ai:Error ? request : request.cloneReadOnly(),
+                inputMessages is ai:Error ? () : inputMessages.cloneReadOnly(), tools.cloneReadOnly(), stop);
+        return wait opened;
+    }
+
+    # Sends a streaming prompt to the model and streams back the generated answer as text
+    # fragments. Streaming produces text only: structured types have no valid intermediate
+    # state, so use `generate` for structured output. When the model stops at its token limit
+    # or its content filter, the stream ends with an `ai:LlmInvalidGenerationError` after the
+    # text received so far.
+    #
+    # The returned stream holds the HTTP connection to the model and the observability span open
+    # until it is read to the end or closed. Call `close()` on the stream when you stop reading it
+    # early, or the connection and the span stay open.
+    #
+    # + prompt - The prompt to use in the request
+    # + return - A stream of text fragments, or an error if the request fails
+    isolated remote function generateAsStream(ai:Prompt prompt) returns stream<string, ai:Error?>|ai:Error {
+        ai:ChatUserMessage message = {role: ai:USER, content: prompt};
+        StreamRequest|ai:Error request = self.buildStreamRequest(message, [], ());
+        json|ai:Error inputMessages = convertMessageToJson(message);
+        // Started on a separate strand for the same reason as `chatAsStream`.
+        future<stream<string, ai:Error?>|ai:Error> opened = start self.openGenerateStream(
+                request is ai:Error ? request : request.cloneReadOnly(),
+                inputMessages is ai:Error ? () : inputMessages.cloneReadOnly());
+        return wait opened;
+    }
+
+    // Starts the chat span and opens the chat stream; `chatAsStream` runs it on a separate strand.
+    private isolated function openChatStream(StreamRequest & readonly|ai:Error request,
+            json & readonly inputMessages, ai:ChatCompletionFunctions[] & readonly tools, string? stop)
+            returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
         observe:ChatSpan span = observe:createChatSpan(self.modelType);
-        span.addProvider(self.publisher);
-        decimal? temp = self.temperature;
-        if temp is decimal {
-            span.addTemperature(temp);
-        }
-        json|ai:Error inputMessage = convertMessageToJson(messages);
-        if inputMessage is json {
-            span.addInputMessages(inputMessage);
-        }
+        self.addStreamSpanAttributes(span, inputMessages);
         if stop is string {
             span.addStopSequence(stop);
         }
         if tools.length() > 0 {
             span.addTools(tools);
         }
-
-        map<string> & readonly|ai:Error authHeaders = self.authProvider.getHeaders();
-        if authHeaders is ai:Error {
-            span.close(authHeaders);
-            return authHeaders;
+        if request is ai:Error {
+            span.close(request);
+            return request;
         }
-        map<string> headers = buildRequestHeaders(authHeaders);
-
-        stream<ai:ChatMessageChunk, ai:Error?>|ai:Error result;
-        if self.publisher == ANTHROPIC {
-            string path = buildStreamPath(self.projectId, self.location, self.modelType, self.publisher);
-            result = self.chatStreamAnthropic(messages, tools, stop, path, headers, span);
-        } else if self.publisher == MISTRAL {
-            string path = buildStreamPath(self.projectId, self.location, self.modelType, self.publisher);
-            result = self.chatStreamOpenAiCompat(messages, tools, stop, path, headers, span);
-        } else if isOpenModelPublisher(self.publisher) {
-            string path = buildOpenModelsPath(self.projectId, self.location);
-            result = self.chatStreamOpenAiCompat(messages, tools, stop, path, headers, span);
-        } else {
-            string path = buildStreamPath(self.projectId, self.location, self.modelType, self.publisher) + "?alt=sse";
-            result = self.chatStreamGemini(messages, tools, stop, path, headers, span);
-        }
-
-        if result is ai:Error {
-            span.close(result);
-        }
-        return result;
+        return openChunkStream(self.vertexAiClient, request, span);
     }
 
-    # Sends a streaming prompt to the model and streams back the generated answer as text
-    # fragments. Streaming produces text only: structured types have no valid intermediate
-    # state, so use `generate` for structured output.
-    #
-    # + prompt - The prompt to use in the request
-    # + return - A stream of text fragments, or an error if the request fails
-    isolated remote function generateAsStream(ai:Prompt prompt) returns stream<string, ai:Error?>|ai:Error {
-        stream<ai:ChatMessageChunk, ai:Error?>|ai:Error chunks = self->chatAsStream({role: ai:USER, content: prompt});
-        if chunks is ai:Error {
-            return chunks;
+    // Starts the generate-content span and opens the text stream; `generateAsStream` runs it on a
+    // separate strand.
+    private isolated function openGenerateStream(StreamRequest & readonly|ai:Error request,
+            json & readonly inputMessages) returns stream<string, ai:Error?>|ai:Error {
+        observe:GenerateContentSpan span = observe:createGenerateContentSpan(self.modelType);
+        self.addStreamSpanAttributes(span, inputMessages);
+        if request is ai:Error {
+            span.close(request);
+            return request;
         }
-        return new stream<string, ai:Error?>(new ChunkTextIterator(chunks));
+        stream<ai:ChatMessageChunk, ai:Error?> chunks = check openChunkStream(self.vertexAiClient, request, span);
+        // `toTextStream` ends the text with an `ai:LlmInvalidGenerationError` when the model stops
+        // at its token limit or content filter, so an incomplete answer is never taken as complete.
+        return ai:toTextStream(chunks);
+    }
+
+    private isolated function addStreamSpanAttributes(observe:LlmSpan span, json inputMessages) {
+        span.addProvider(self.publisher);
+        decimal? temp = self.temperature;
+        if temp is decimal {
+            span.addTemperature(temp);
+        }
+        if inputMessages !is () {
+            span.addInputMessages(inputMessages);
+        }
+    }
+
+    // Builds the streaming request for this model's publisher: the endpoint, the wire-format
+    // payload and the auth headers.
+    private isolated function buildStreamRequest(ai:ChatMessage[]|ai:ChatUserMessage messages,
+            ai:ChatCompletionFunctions[] tools, string? stop) returns StreamRequest|ai:Error {
+        map<string> & readonly authHeaders = check self.authProvider.getHeaders();
+        map<string> headers = buildRequestHeaders(authHeaders);
+        if self.publisher == ANTHROPIC {
+            return {
+                format: ANTHROPIC_SSE,
+                path: buildStreamPath(self.projectId, self.location, self.modelType, self.publisher),
+                payload: check self.buildAnthropicStreamPayload(messages, tools, stop),
+                headers
+            };
+        }
+        if self.publisher == MISTRAL {
+            return {
+                format: OPENAI_COMPAT_SSE,
+                path: buildStreamPath(self.projectId, self.location, self.modelType, self.publisher),
+                // Mistral reports usage on its final chunk without being asked, and its API isn't
+                // documented to accept `stream_options`, so it isn't sent.
+                payload: check self.buildOpenAiCompatStreamPayload(messages, tools, stop, false),
+                headers
+            };
+        }
+        if isOpenModelPublisher(self.publisher) {
+            return {
+                format: OPENAI_COMPAT_SSE,
+                path: buildOpenModelsPath(self.projectId, self.location),
+                payload: check self.buildOpenAiCompatStreamPayload(messages, tools, stop, true),
+                headers
+            };
+        }
+        return {
+            format: GEMINI_SSE,
+            path: buildStreamPath(self.projectId, self.location, self.modelType, self.publisher) + "?alt=sse",
+            payload: check self.buildGeminiStreamPayload(messages, tools, stop),
+            headers
+        };
     }
 
     // ── Private publisher-specific chat implementations ───────────────────────
@@ -399,11 +465,10 @@ public isolated distinct client class ModelProvider {
         };
     }
 
-    // ── Private publisher-specific streaming implementations ──────────────────
+    // ── Private publisher-specific streaming payloads ─────────────────────────
 
-    private isolated function chatStreamGemini(ai:ChatMessage[]|ai:ChatUserMessage messages,
-            ai:ChatCompletionFunctions[] tools, string? stop, string path, map<string> headers,
-            observe:ChatSpan span) returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
+    private isolated function buildGeminiStreamPayload(ai:ChatMessage[]|ai:ChatUserMessage messages,
+            ai:ChatCompletionFunctions[] tools, string? stop) returns map<json>|ai:Error {
         var [contents, systemInstruction] = check convertMessagesToVertexAiContents(messages);
 
         VertexAiGenerationConfig generationConfig = {maxOutputTokens: self.maxTokens};
@@ -429,631 +494,616 @@ public isolated distinct client class ModelProvider {
         if tools.length() > 0 {
             requestPayload["tools"] = mapToVertexAiTools(tools).toJson();
         }
-
-        stream<http:SseEvent, error?>|ai:Error sseStream =
-            openSseStream(self.vertexAiClient, path, requestPayload, headers);
-        if sseStream is ai:Error {
-            return sseStream;
-        }
-        stream<ai:ChatMessageChunk, ai:Error?> chunkStream = new (new GeminiChunkIterator(sseStream, span));
-        return chunkStream;
+        return requestPayload;
     }
 
-    private isolated function chatStreamAnthropic(ai:ChatMessage[]|ai:ChatUserMessage messages,
-            ai:ChatCompletionFunctions[] tools, string? stop, string path, map<string> headers,
-            observe:ChatSpan span) returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
+    private isolated function buildAnthropicStreamPayload(ai:ChatMessage[]|ai:ChatUserMessage messages,
+            ai:ChatCompletionFunctions[] tools, string? stop) returns map<json>|ai:Error {
         var [anthropicMessages, systemPrompt] = check convertMessagesToAnthropicMessages(messages);
-
         AnthropicTool[] anthropicTools = mapToAnthropicTools(tools);
         map<json> requestPayload = buildAnthropicPayload(
             anthropicMessages, systemPrompt, anthropicTools, (),
             self.maxTokens, self.temperature, stop);
         requestPayload["stream"] = true;
-
-        stream<http:SseEvent, error?>|ai:Error sseStream =
-            openSseStream(self.vertexAiClient, path, requestPayload, headers);
-        if sseStream is ai:Error {
-            return sseStream;
-        }
-        stream<ai:ChatMessageChunk, ai:Error?> chunkStream = new (new AnthropicChunkIterator(sseStream, span));
-        return chunkStream;
+        return requestPayload;
     }
 
-    private isolated function chatStreamOpenAiCompat(ai:ChatMessage[]|ai:ChatUserMessage messages,
-            ai:ChatCompletionFunctions[] tools, string? stop, string path, map<string> headers,
-            observe:ChatSpan span) returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
-        MistralMessage[]|ai:Error mistralMessages = convertMessagesToMistralMessages(messages);
-        if mistralMessages is ai:Error {
-            return mistralMessages;
-        }
-
+    private isolated function buildOpenAiCompatStreamPayload(ai:ChatMessage[]|ai:ChatUserMessage messages,
+            ai:ChatCompletionFunctions[] tools, string? stop, boolean requestUsage) returns map<json>|ai:Error {
+        MistralMessage[] mistralMessages = check convertMessagesToMistralMessages(messages);
         MistralTool[] mistralTools = mapToMistralTools(tools);
         string modelId = string `${self.publisher}/${self.modelType}`;
         map<json> requestPayload = buildMistralPayload(
             modelId, mistralMessages, mistralTools, (),
             self.maxTokens, self.temperature, stop);
         requestPayload["stream"] = true;
-        // Both the open-models `openapi/chat/completions` endpoint and Mistral's
-        // `:streamRawPredict` follow the OpenAI streaming spec, which omits `usage`
-        // from a streamed response unless usage reporting is explicitly requested.
-        requestPayload["stream_options"] = {"include_usage": true};
-
-        stream<http:SseEvent, error?>|ai:Error sseStream =
-            openSseStream(self.vertexAiClient, path, requestPayload, headers);
-        if sseStream is ai:Error {
-            return sseStream;
+        if requestUsage {
+            // The open-models endpoint follows the OpenAI streaming spec, which leaves `usage` out
+            // of a streamed response unless usage reporting is asked for.
+            requestPayload["stream_options"] = {"include_usage": true};
         }
-        stream<ai:ChatMessageChunk, ai:Error?> chunkStream = new (new OpenAiCompatChunkIterator(sseStream, span));
-        return chunkStream;
+        return requestPayload;
+    }
+}
+
+// ── Streaming ─────────────────────────────────────────────────────────────────
+
+# The wire format of a streaming endpoint, which picks the iterator that reads it.
+enum StreamFormat {
+    GEMINI_SSE,
+    ANTHROPIC_SSE,
+    OPENAI_COMPAT_SSE
+}
+
+# A streaming request, built on the caller's strand and opened on a separate one.
+type StreamRequest record {|
+    # The wire format of the endpoint
+    StreamFormat format;
+    # The endpoint path
+    string path;
+    # The request payload
+    map<json> payload;
+    # The request headers, auth included
+    map<string> headers;
+|};
+
+# Opens the SSE stream for a streaming request and wraps it in the iterator for its wire format.
+# The span is closed here if the connection fails, and by the stream otherwise.
+#
+# + vertexAiClient - The HTTP client for the Vertex AI endpoint
+# + request - The streaming request
+# + span - The span of the streamed response
+# + return - The chunk stream, or an `ai:Error` if the stream could not be opened
+isolated function openChunkStream(http:Client vertexAiClient, StreamRequest request, StreamSpan span)
+        returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
+    stream<http:SseEvent, error?>|ai:Error sseStream =
+        openSseStream(vertexAiClient, request.path, request.payload, request.headers);
+    if sseStream is ai:Error {
+        closeSpan(span, sseStream);
+        return sseStream;
+    }
+    ModelStream modelStream = new (sseStream, span);
+    if request.format == GEMINI_SSE {
+        return new stream<ai:ChatMessageChunk, ai:Error?>(new GeminiChunkIterator(modelStream));
+    }
+    if request.format == ANTHROPIC_SSE {
+        return new stream<ai:ChatMessageChunk, ai:Error?>(new AnthropicChunkIterator(modelStream));
+    }
+    return new stream<ai:ChatMessageChunk, ai:Error?>(new OpenAiCompatChunkIterator(modelStream));
+}
+
+# The bookkeeping every streamed response shares, whatever its wire format: reading the SSE
+# events, knowing whether the model signalled the end of its answer, recording what the caller
+# receives on the span, and ending the stream and the span exactly once.
+#
+# The three iterators below only parse their wire format. Each one marks the response complete
+# when its model's end signal arrives (a finish reason, Anthropic's `stop_reason` or
+# `message_stop`, or `[DONE]`), and this object decides how the stream ends:
+# - if the events run out before that signal, the connection dropped mid-answer, so the stream
+#   ends with an `ai:LlmConnectionError` rather than handing back a truncated answer;
+# - if reading fails after it, every chunk was already delivered, so it is only logged.
+#
+# When tracing is on, the content and tool calls the caller receives are assembled into the
+# span's output message, as `chat()` records it. The span is closed on a separate strand, so the
+# strand reading the stream keeps its current span.
+class ModelStream {
+    private final stream<http:SseEvent, error?> sseStream;
+    private final StreamSpan span;
+    // Off when tracing is disabled, so a stream doesn't hold the whole answer for a span that
+    // records nothing.
+    private final boolean recordOutput;
+    private boolean done = false;
+    // Whether the model signalled the end of its answer.
+    private boolean completed = false;
+    // Whether any content, reasoning or tool call has reached the caller.
+    private boolean produced = false;
+    private final string[] contentFragments = [];
+    private final map<StreamedToolCall> toolCalls = {};
+
+    isolated function init(stream<http:SseEvent, error?> sseStream, StreamSpan span,
+            boolean recordOutput = tracing:isTracingEnabled()) {
+        self.sseStream = sseStream;
+        self.span = span;
+        self.recordOutput = recordOutput;
+    }
+
+    # Reads the next non-blank `data` payload.
+    #
+    # + return - The trimmed payload, `()` once the stream has ended normally, or the error it
+    # ended with
+    isolated function nextData() returns string|ai:Error? {
+        if self.isDone() {
+            return ();
+        }
+        while true {
+            record {|http:SseEvent value;|}|error? event = self.sseStream.next();
+            if event is () {
+                if self.isCompleted() {
+                    return self.finish();
+                }
+                return self.failWith(error ai:LlmConnectionError("Model stream ended before the response was complete"));
+            }
+            if event is error {
+                ai:Error err = error ai:LlmConnectionError("Error while reading the model stream", event);
+                if self.isCompleted() {
+                    log:printWarn("Failed to read the end of a completed model stream", err);
+                    return self.finish();
+                }
+                return self.failWith(err);
+            }
+            string? data = event.value.data;
+            if data is string && data.trim() != "" {
+                return data.trim();
+            }
+        }
+    }
+
+    # Hands a chunk to the caller, recording its id and finish reason on the span and keeping its
+    # content and tool calls for the span's output.
+    #
+    # + chunk - The chunk to hand over
+    # + return - The chunk, as the iterator's next value
+    isolated function emit(ai:ChatMessageChunk chunk) returns record {|ai:ChatMessageChunk value;|} {
+        string? id = chunk.id;
+        if id is string {
+            self.llmSpan().addResponseId(id);
+        }
+        ai:FinishReason? finishReason = chunk.finishReason;
+        if finishReason is ai:FinishReason {
+            self.llmSpan().addFinishReason(finishReason);
+        }
+        if carriesOutput(chunk) {
+            lock {
+                self.produced = true;
+            }
+        }
+        if self.recordOutput {
+            self.collectOutput(chunk);
+        }
+        return {value: chunk};
+    }
+
+    # Records the token usage a wire chunk reports.
+    #
+    # + inputTokens - The prompt token count, if reported
+    # + outputTokens - The completion token count, if reported
+    isolated function addUsage(int? inputTokens, int? outputTokens) {
+        if inputTokens is int {
+            self.llmSpan().addInputTokenCount(inputTokens);
+        }
+        if outputTokens is int {
+            self.llmSpan().addOutputTokenCount(outputTokens);
+        }
+    }
+
+    # Records the response id when the wire format sends it apart from the chunks.
+    #
+    # + id - The response id
+    isolated function addResponseId(string id) {
+        self.llmSpan().addResponseId(id);
+    }
+
+    # Marks the answer as complete: the model signalled its end.
+    isolated function markCompleted() {
+        lock {
+            self.completed = true;
+        }
+    }
+
+    # Returns whether any content, reasoning or tool call has reached the caller.
+    #
+    # + return - `true` once a chunk carrying output was handed over
+    isolated function hasProduced() returns boolean {
+        lock {
+            return self.produced;
+        }
+    }
+
+    # Ends the stream normally.
+    #
+    # + return - `()`, the iterator's end-of-stream value
+    isolated function finish() returns () {
+        ai:Error? ignored = self.end((), false);
+        if ignored is ai:Error {
+            // `end` only returns an error when the caller closes the stream.
+        }
+        return ();
+    }
+
+    # Ends the stream with an error.
+    #
+    # + err - The error the stream ends with
+    # + return - The error, as the iterator's next value
+    isolated function failWith(ai:Error err) returns ai:Error {
+        ai:Error? ignored = self.end(err, false);
+        if ignored is ai:Error {
+            // `err` is the root cause, so a failure to also close the SSE stream is not reported over it.
+        }
+        return err;
+    }
+
+    # Ends the stream when the caller closes it. Safe to call more than once.
+    #
+    # + return - An error if the connection could not be closed
+    isolated function close() returns ai:Error? {
+        return self.end((), true);
+    }
+
+    # Returns the assistant message assembled from the chunks handed over so far.
+    #
+    # + return - The message, or `()` if no content or tool call was handed over or the output
+    # isn't being recorded
+    isolated function outputMessage() returns ai:ChatAssistantMessage? {
+        lock {
+            string content = string:'join("", ...self.contentFragments);
+            if content.length() == 0 && self.toolCalls.length() == 0 {
+                return ();
+            }
+            ai:ChatAssistantMessage message = {role: ai:ASSISTANT, content: content.length() > 0 ? content : ()};
+            if self.toolCalls.length() > 0 {
+                message.toolCalls = toFunctionCalls(self.toolCalls.toArray());
+            }
+            return message.clone();
+        }
+    }
+
+    private isolated function collectOutput(ai:ChatMessageChunk chunk) {
+        lock {
+            string? content = chunk.content;
+            if content is string {
+                self.contentFragments.push(content);
+            }
+            foreach ai:ToolCallChunk toolCall in chunk.toolCalls ?: [] {
+                string key = toolCall.index.toString();
+                StreamedToolCall accumulated = self.toolCalls[key] ?: {index: toolCall.index};
+                string? id = toolCall.id;
+                if id is string {
+                    accumulated.id = id;
+                }
+                string? name = toolCall.name;
+                if name is string {
+                    accumulated.name = name;
+                }
+                string? arguments = toolCall.arguments;
+                if arguments is string {
+                    accumulated.argumentFragments.push(arguments);
+                }
+                self.toolCalls[key] = accumulated;
+            }
+        }
+    }
+
+    // Ends the stream once: closes the SSE stream, records the output, and closes the span, with
+    // `err` when the stream failed. A failure to close the SSE stream is reported only when the
+    // caller closed the stream; after a failure `err` is the root cause, and after a complete
+    // answer every chunk was already delivered, so it is only logged.
+    private isolated function end(ai:Error? err, boolean reportCloseError) returns ai:Error? {
+        lock {
+            if self.done {
+                return;
+            }
+            self.done = true;
+        }
+        error? closeResult = self.sseStream.close();
+        ai:ChatAssistantMessage? output = self.outputMessage();
+        if output is ai:ChatAssistantMessage {
+            self.llmSpan().addOutputType(observe:TEXT);
+            self.llmSpan().addOutputMessages(stripThoughtSignatures(output));
+        }
+        if err is ai:Error {
+            closeStreamSpan(self.span, err);
+            return;
+        }
+        if closeResult is () {
+            closeStreamSpan(self.span);
+            return;
+        }
+        ai:Error closeError = error ai:LlmConnectionError("Error while closing the model stream", closeResult);
+        if reportCloseError {
+            closeStreamSpan(self.span, closeError);
+            return closeError;
+        }
+        log:printWarn("Failed to close the completed model stream", closeError);
+        closeStreamSpan(self.span);
+    }
+
+    // The span as its interface, for recording attributes.
+    private isolated function llmSpan() returns observe:LlmSpan {
+        return self.span;
+    }
+
+    private isolated function isDone() returns boolean {
+        lock {
+            return self.done;
+        }
+    }
+
+    private isolated function isCompleted() returns boolean {
+        lock {
+            return self.completed;
+        }
+    }
+}
+
+# A tool call assembled from streamed `ai:ToolCallChunk` fragments that share an `index`.
+type StreamedToolCall record {|
+    # Index shared by the fragments of the call
+    int index;
+    # Identifier of the call, from its first fragment
+    string id?;
+    # Name of the function to call, from its first fragment
+    string name?;
+    # The JSON-string argument fragments, in the order they arrived
+    string[] argumentFragments = [];
+|};
+
+# Converts streamed tool calls into the `ai:FunctionCall` values a span records.
+#
+# + calls - The assembled tool calls
+# + return - The function calls; arguments that aren't a JSON object are recorded as empty
+isolated function toFunctionCalls(StreamedToolCall[] calls) returns ai:FunctionCall[] {
+    ai:FunctionCall[] result = [];
+    foreach StreamedToolCall call in calls {
+        string arguments = string:'join("", ...call.argumentFragments);
+        map<json>|error parsed = arguments == "" ? {} : arguments.fromJsonStringWithType();
+        ai:FunctionCall functionCall = {name: call.name ?: "", arguments: parsed is map<json> ? parsed : {}};
+        string? id = call.id;
+        if id is string {
+            functionCall.id = id;
+        }
+        result.push(functionCall);
+    }
+    return result;
+}
+
+# Returns whether a chunk carries content, reasoning or a tool call.
+#
+# + chunk - The chunk
+# + return - `true` if the chunk carries output for the caller
+isolated function carriesOutput(ai:ChatMessageChunk chunk) returns boolean =>
+    chunk.content is string || chunk.reasoning is string || chunk.toolCalls is ai:ToolCallChunk[];
+
+# The span of a streamed response: a chat span, or a generate-content span for `generateAsStream`.
+type StreamSpan observe:ChatSpan|observe:GenerateContentSpan;
+
+# Closes the span of a streamed response.
+#
+# + span - The span
+# + err - The error the response ended with, if any
+isolated function closeSpan(StreamSpan span, error? err = ()) {
+    if span is observe:ChatSpan {
+        span.close(err);
+    } else if span is observe:GenerateContentSpan {
+        span.close(err);
+    }
+}
+
+# Closes the span of a streamed response on a separate strand. Closing a span makes its parent the
+# current span of the strand that closes it, so closing it on the strand that reads the stream
+# would nest that strand's later spans under the call that opened the stream.
+#
+# + span - The span of the streamed response
+# + err - The error the stream ended with, if any
+isolated function closeStreamSpan(StreamSpan span, error? err = ()) {
+    future<()> closed = start closeSpan(span, err);
+    error? result = wait closed;
+    if result is error {
+        log:printError("Failed to close the span of a streaming response", result);
     }
 }
 
 # Iterator that converts Vertex AI Gemini's Server-Sent Event stream into a stream of
 # normalized `ai:ChatMessageChunk` values. Each `data:` line is parsed as a partial
-# `VertexAiResponse` and mapped via `toAiChunkGemini`, which returns `()` for an event
-# that carries nothing for the caller (e.g. a candidate with no text, tool call, or finish
-# reason); blank lines are skipped and the chat span is closed once the stream is done.
-# Gemini has no `[DONE]` sentinel - the stream simply closes when generation finishes. The
-# chunk carrying a `finishReason` marks the answer complete; if the stream closes before
-# one arrives, the connection dropped mid-answer and it ends with an `ai:LlmConnectionError`.
+# `VertexAiResponse` and mapped via `toAiChunkGemini`, which returns `()` for an event that
+# carries nothing for the caller. Gemini has no `[DONE]` sentinel: the chunk carrying a
+# `finishReason` marks the answer complete.
 #
 # A frame that cannot be parsed is reported as an error rather than skipped: Vertex emits
-# `{"error": {...}}` mid-stream when a generation is cut short, and skipping it would end
-# the stream silently, handing the caller a truncated answer that looks complete. That
-# frame also parses cleanly into the open `VertexAiResponse` record, so it is detected
-# explicitly before the chunk is bound.
+# `{"error": {...}}` mid-stream when a generation is cut short, and that frame also parses
+# cleanly into the open `VertexAiResponse` record, so it is detected explicitly. A response that
+# ends with a finish reason this module doesn't recognise (such as `MALFORMED_FUNCTION_CALL`)
+# before any output reached the caller is a failed generation, and fails as it does in `chat()`.
 #
-# The running tool-call index is held here rather than in the mapping function: the
-# `ai:ToolCallChunk.index` contract identifies a call across the whole stream, so a
-# per-chunk counter would give two function calls arriving in separate events the same
-# index and a consumer accumulating by index would concatenate their arguments.
+# The running tool-call index is held here because `ai:ToolCallChunk.index` identifies a call
+# across the whole stream: two function calls arriving in separate events need distinct indexes.
 class GeminiChunkIterator {
-    private stream<http:SseEvent, error?> sseStream;
-    private observe:ChatSpan span;
-    private boolean done = false;
-    private boolean completed = false;
+    private final ModelStream modelStream;
     private int nextToolCallIndex = 0;
 
-    isolated function init(stream<http:SseEvent, error?> sseStream, observe:ChatSpan span) {
-        self.sseStream = sseStream;
-        self.span = span;
+    isolated function init(ModelStream modelStream) {
+        self.modelStream = modelStream;
     }
 
     public isolated function next() returns record {|ai:ChatMessageChunk value;|}|ai:Error? {
-        if self.isDone() {
-            return ();
-        }
         while true {
-            record {|http:SseEvent value;|}|error? event = self.sseStream.next();
-            if event is () {
-                return self.endOfTransport();
+            string|ai:Error? data = self.modelStream.nextData();
+            if data !is string {
+                return data;
             }
-            if event is error {
-                return self.readFailure(event);
-            }
-            string? data = event.value.data;
-            if data is () {
-                continue;
-            }
-            string trimmedData = data.trim();
-            if trimmedData == "" {
-                continue;
-            }
-            json|error payload = trimmedData.fromJsonString();
+            json|error payload = data.fromJsonString();
             if payload is error {
-                return self.failStream(error ai:LlmInvalidResponseError(
+                return self.modelStream.failWith(error ai:LlmInvalidResponseError(
                         "Invalid or malformed chunk received from the model", payload));
             }
             string? errorMessage = extractStreamErrorFrame(payload);
             if errorMessage is string {
-                return self.failStream(
+                return self.modelStream.failWith(
                         error ai:LlmError(string `Error received mid-stream from the model: ${errorMessage}`));
             }
             VertexAiResponse|error wireChunk = payload.cloneWithType();
             if wireChunk is error {
-                return self.failStream(error ai:LlmInvalidResponseError(
+                return self.modelStream.failWith(error ai:LlmInvalidResponseError(
                         "Unexpected chunk shape received from the model", wireChunk));
             }
-            self.recordUsage(wireChunk);
-            if hasGeminiFinishReason(wireChunk) {
-                self.markCompleted();
+            VertexAiUsageMetadata? usage = wireChunk.usageMetadata;
+            if usage is VertexAiUsageMetadata {
+                self.modelStream.addUsage(usage.promptTokenCount, usage.candidatesTokenCount);
             }
-            var [chunk, nextIndex] = toAiChunkGemini(wireChunk, self.getNextToolCallIndex());
-            self.setNextToolCallIndex(nextIndex);
+            if hasGeminiFinishReason(wireChunk) {
+                self.modelStream.markCompleted();
+            }
+            int toolCallIndex;
+            lock {
+                toolCallIndex = self.nextToolCallIndex;
+            }
+            var [chunk, nextIndex] = toAiChunkGemini(wireChunk, toolCallIndex);
+            lock {
+                self.nextToolCallIndex = nextIndex;
+            }
             if chunk is () {
                 continue;
             }
-            self.recordChunk(chunk);
-            return {value: chunk};
+            if chunk.finishReason == ai:OTHER && !carriesOutput(chunk) && !self.modelStream.hasProduced() {
+                VertexAiCandidate[] candidates = wireChunk.candidates ?: [];
+                return self.modelStream.failWith(error ai:LlmInvalidResponseError(candidates.length() > 0
+                        ? buildEmptyCandidateMessage(candidates[0]) : "Empty response from the Vertex AI model"));
+            }
+            return self.modelStream.emit(chunk);
         }
     }
 
     public isolated function close() returns ai:Error? {
-        if !self.markDone() {
-            self.span.close();
-        }
-        error? result = self.sseStream.close();
-        if result is error {
-            return error ai:LlmConnectionError("Error while closing the model stream", result);
-        }
-        return ();
-    }
-
-    private isolated function recordChunk(ai:ChatMessageChunk chunk) {
-        recordChunkOnSpan(self.span, chunk);
-    }
-
-    // Vertex reports token usage on the raw wire chunk, not on `ai:ChatMessageChunk`, so it
-    // is pushed onto the span directly from `w` rather than through the mapped chunk.
-    private isolated function recordUsage(VertexAiResponse w) {
-        VertexAiUsageMetadata? usage = w.usageMetadata;
-        if usage is VertexAiUsageMetadata {
-            int? promptTokens = usage.promptTokenCount;
-            if promptTokens is int {
-                self.span.addInputTokenCount(promptTokens);
-            }
-            int? completionTokens = usage.candidatesTokenCount;
-            if completionTokens is int {
-                self.span.addOutputTokenCount(completionTokens);
-            }
-        }
-    }
-
-    // The transport ended. That is a clean finish only once the model has signalled the end of
-    // its answer; otherwise the connection dropped mid-answer and what arrived is truncated.
-    private isolated function endOfTransport() returns ai:Error? {
-        if self.isCompleted() {
-            return self.finish();
-        }
-        return self.failStream(error ai:LlmConnectionError("Model stream ended before the response was complete"));
-    }
-
-    // A read failure after the model signalled completion loses nothing the caller needs, so it
-    // is logged and the stream ends normally; before that point it fails the stream.
-    private isolated function readFailure(error cause) returns ai:Error? {
-        ai:Error err = error ai:LlmConnectionError("Error while reading the model stream", cause);
-        if self.isCompleted() {
-            log:printWarn("Failed to read the end of a completed model stream", err);
-            return self.finish();
-        }
-        return self.failStream(err);
-    }
-
-    private isolated function markCompleted() {
-        lock {
-            self.completed = true;
-        }
-    }
-
-    private isolated function isCompleted() returns boolean {
-        lock {
-            return self.completed;
-        }
-    }
-
-    private isolated function finish() returns () {
-        if !self.markDone() {
-            self.span.close();
-        }
-        return ();
-    }
-
-    // Ends the stream with an error, closing the span exactly once.
-    private isolated function failStream(ai:Error err) returns ai:Error {
-        if !self.markDone() {
-            self.span.close(err);
-        }
-        return err;
-    }
-
-    private isolated function getNextToolCallIndex() returns int {
-        lock {
-            return self.nextToolCallIndex;
-        }
-    }
-
-    private isolated function setNextToolCallIndex(int index) {
-        lock {
-            self.nextToolCallIndex = index;
-        }
-    }
-
-    private isolated function isDone() returns boolean {
-        lock {
-            return self.done;
-        }
-    }
-
-    // Marks the stream as done, returning whether it was already marked before this call.
-    private isolated function markDone() returns boolean {
-        lock {
-            boolean wasDone = self.done;
-            self.done = true;
-            return wasDone;
-        }
+        return self.modelStream.close();
     }
 }
 
 # Iterator that converts the Anthropic (on Vertex `:streamRawPredict`) Server-Sent Event
-# stream into a stream of normalized `ai:ChatMessageChunk` values. Each event is parsed
-# into an `AnthropicStreamEvent` and mapped via `toAiChunkAnthropicEvent`. `message_start`
-# and `message_delta` carry the message id and token usage respectively; since neither
-# field exists on `ai:ChatMessageChunk`, they are read off the raw event here and pushed
-# onto the span directly, and the captured id is stamped onto every subsequent chunk. The
-# stream ends on `message_stop`, or when the underlying SSE stream closes after the
-# `message_delta` carrying the stop reason; a stream that closes before that ends with an
-# `ai:LlmConnectionError`. The chat span is closed once the stream ends.
+# stream into a stream of normalized `ai:ChatMessageChunk` values. Each event is parsed into an
+# `AnthropicStreamEvent` and mapped via `toAiChunkAnthropicEvent`. `message_start` carries the
+# message id and prompt tokens, and `message_delta` the output tokens and stop reason; the
+# captured id is stamped onto every later chunk. The `message_delta` carrying the stop reason
+# marks the answer complete, and `message_stop` ends the stream.
 #
-# An `error` event carries the failure Anthropic reports mid-stream (an overload, an
-# aborted generation); its `type` and `message` are surfaced so an overload is
-# distinguishable from an invalid request. Unparseable frames are likewise reported
-# rather than skipped, so a cut-short generation never looks like a clean finish.
+# An `error` event carries the failure Anthropic reports mid-stream (an overload, an aborted
+# generation); its `type` and `message` are surfaced so an overload is distinguishable from an
+# invalid request.
 class AnthropicChunkIterator {
-    private stream<http:SseEvent, error?> sseStream;
-    private observe:ChatSpan span;
-    private boolean done = false;
-    private boolean completed = false;
+    private final ModelStream modelStream;
     private string? responseId = ();
 
-    isolated function init(stream<http:SseEvent, error?> sseStream, observe:ChatSpan span) {
-        self.sseStream = sseStream;
-        self.span = span;
+    isolated function init(ModelStream modelStream) {
+        self.modelStream = modelStream;
     }
 
     public isolated function next() returns record {|ai:ChatMessageChunk value;|}|ai:Error? {
-        if self.isDone() {
-            return ();
-        }
         while true {
-            record {|http:SseEvent value;|}|error? event = self.sseStream.next();
-            if event is () {
-                return self.endOfTransport();
+            string|ai:Error? data = self.modelStream.nextData();
+            if data !is string {
+                return data;
             }
-            if event is error {
-                return self.readFailure(event);
-            }
-            string? data = event.value.data;
-            if data is () {
-                continue;
-            }
-            string trimmedData = data.trim();
-            if trimmedData == "" {
-                continue;
-            }
-            json|error payload = trimmedData.fromJsonString();
+            json|error payload = data.fromJsonString();
             if payload is error {
-                return self.failStream(error ai:LlmInvalidResponseError(
+                return self.modelStream.failWith(error ai:LlmInvalidResponseError(
                         "Invalid or malformed chunk received from the model", payload));
             }
             AnthropicStreamEvent|error wireEvent = payload.cloneWithType();
             if wireEvent is error {
-                return self.failStream(error ai:LlmInvalidResponseError(
+                return self.modelStream.failWith(error ai:LlmInvalidResponseError(
                         "Unexpected chunk shape received from the model", wireEvent));
             }
             if wireEvent.'type == "error" {
-                return self.failStream(error ai:LlmError(
+                return self.modelStream.failWith(error ai:LlmError(
                         string `Error received mid-stream from the model: ${describeAnthropicStreamError(wireEvent)}`));
             }
             if wireEvent.'type == "message_start" {
-                self.recordMessageStart(wireEvent);
+                string? id = wireEvent.message?.id;
+                if id is string {
+                    lock {
+                        self.responseId = id;
+                    }
+                    self.modelStream.addResponseId(id);
+                }
+                self.modelStream.addUsage(wireEvent.message?.usage?.input_tokens, ());
                 continue;
             }
             if wireEvent.'type == "message_delta" {
-                self.recordOutputTokens(wireEvent);
+                self.modelStream.addUsage((), wireEvent.usage?.output_tokens);
                 if wireEvent.delta?.stop_reason is string {
-                    self.markCompleted();
+                    self.modelStream.markCompleted();
                 }
+            }
+            if wireEvent.'type == "message_stop" {
+                self.modelStream.markCompleted();
             }
             ai:ChatMessageChunk? chunk = toAiChunkAnthropicEvent(wireEvent);
             if chunk is ai:ChatMessageChunk {
-                string? id = self.getResponseId();
+                string? id;
+                lock {
+                    id = self.responseId;
+                }
                 if id is string {
                     chunk.id = id;
                 }
-                self.recordChunk(chunk);
-                return {value: chunk};
+                return self.modelStream.emit(chunk);
             }
             if wireEvent.'type == "message_stop" {
-                return self.finish();
+                return self.modelStream.finish();
             }
         }
     }
 
     public isolated function close() returns ai:Error? {
-        if !self.markDone() {
-            self.span.close();
-        }
-        error? result = self.sseStream.close();
-        if result is error {
-            return error ai:LlmConnectionError("Error while closing the model stream", result);
-        }
-        return ();
-    }
-
-    private isolated function recordChunk(ai:ChatMessageChunk chunk) {
-        recordChunkOnSpan(self.span, chunk);
-    }
-
-    // Captures the message id and prompt token count carried by `message_start`, pushing
-    // the prompt tokens straight onto the span since `message_start` maps to no chunk.
-    private isolated function recordMessageStart(AnthropicStreamEvent event) {
-        string? id = event.message?.id;
-        if id is string {
-            self.setResponseId(id);
-        }
-        int? promptTokens = event.message?.usage?.input_tokens;
-        if promptTokens is int {
-            self.span.addInputTokenCount(promptTokens);
-        }
-    }
-
-    private isolated function recordOutputTokens(AnthropicStreamEvent event) {
-        int? completionTokens = event.usage?.output_tokens;
-        if completionTokens is int {
-            self.span.addOutputTokenCount(completionTokens);
-        }
-    }
-
-    // The transport ended. That is a clean finish only once the model has signalled the end of
-    // its answer; otherwise the connection dropped mid-answer and what arrived is truncated.
-    private isolated function endOfTransport() returns ai:Error? {
-        if self.isCompleted() {
-            return self.finish();
-        }
-        return self.failStream(error ai:LlmConnectionError("Model stream ended before the response was complete"));
-    }
-
-    // A read failure after the model signalled completion loses nothing the caller needs, so it
-    // is logged and the stream ends normally; before that point it fails the stream.
-    private isolated function readFailure(error cause) returns ai:Error? {
-        ai:Error err = error ai:LlmConnectionError("Error while reading the model stream", cause);
-        if self.isCompleted() {
-            log:printWarn("Failed to read the end of a completed model stream", err);
-            return self.finish();
-        }
-        return self.failStream(err);
-    }
-
-    private isolated function markCompleted() {
-        lock {
-            self.completed = true;
-        }
-    }
-
-    private isolated function isCompleted() returns boolean {
-        lock {
-            return self.completed;
-        }
-    }
-
-    private isolated function finish() returns () {
-        if !self.markDone() {
-            self.span.close();
-        }
-        return ();
-    }
-
-    // Ends the stream with an error, closing the span exactly once.
-    private isolated function failStream(ai:Error err) returns ai:Error {
-        if !self.markDone() {
-            self.span.close(err);
-        }
-        return err;
-    }
-
-    private isolated function getResponseId() returns string? {
-        lock {
-            return self.responseId;
-        }
-    }
-
-    private isolated function setResponseId(string responseId) {
-        lock {
-            self.responseId = responseId;
-        }
-        self.span.addResponseId(responseId);
-    }
-
-    private isolated function isDone() returns boolean {
-        lock {
-            return self.done;
-        }
-    }
-
-    // Marks the stream as done, returning whether it was already marked before this call.
-    private isolated function markDone() returns boolean {
-        lock {
-            boolean wasDone = self.done;
-            self.done = true;
-            return wasDone;
-        }
+        return self.modelStream.close();
     }
 }
 
 # Iterator that converts a streamed OpenAI-compatible Server-Sent Event stream (used by the
-# Mistral `:streamRawPredict` endpoint and the open-models `openapi/chat/completions`
-# endpoint) into a stream of normalized `ai:ChatMessageChunk` values. Each `data:` line is
-# parsed into the wire chunk and mapped via `toAiChunkOpenAiCompat`, which returns `()` for
-# a chunk that carries nothing for the caller; the terminating `[DONE]` sentinel ends the
-# stream, blank lines are skipped, and the chat span is closed once done. A stream that
-# closes before any choice carries a finish reason ends with an `ai:LlmConnectionError`.
-#
-# A frame that cannot be parsed is reported as an error rather than skipped, so a
-# generation cut short mid-stream never reaches the caller as a clean, truncated answer.
+# Mistral `:streamRawPredict` endpoint and the open-models `openapi/chat/completions` endpoint)
+# into a stream of normalized `ai:ChatMessageChunk` values. Each `data:` line is parsed into the
+# wire chunk and mapped via `toAiChunkOpenAiCompat`, which returns `()` for a chunk that carries
+# nothing for the caller. A chunk with a finish reason marks the answer complete, and the
+# `[DONE]` sentinel ends the stream.
 class OpenAiCompatChunkIterator {
-    private stream<http:SseEvent, error?> sseStream;
-    private observe:ChatSpan span;
-    private boolean done = false;
-    private boolean completed = false;
+    private final ModelStream modelStream;
 
-    isolated function init(stream<http:SseEvent, error?> sseStream, observe:ChatSpan span) {
-        self.sseStream = sseStream;
-        self.span = span;
+    isolated function init(ModelStream modelStream) {
+        self.modelStream = modelStream;
     }
 
     public isolated function next() returns record {|ai:ChatMessageChunk value;|}|ai:Error? {
-        if self.isDone() {
-            return ();
-        }
         while true {
-            record {|http:SseEvent value;|}|error? event = self.sseStream.next();
-            if event is () {
-                return self.endOfTransport();
+            string|ai:Error? data = self.modelStream.nextData();
+            if data !is string {
+                return data;
             }
-            if event is error {
-                return self.readFailure(event);
+            if data == "[DONE]" {
+                self.modelStream.markCompleted();
+                return self.modelStream.finish();
             }
-            string? data = event.value.data;
-            if data is () {
-                continue;
-            }
-            string trimmedData = data.trim();
-            if trimmedData == "" {
-                continue;
-            }
-            if trimmedData == "[DONE]" {
-                return self.finish();
-            }
-            json|error payload = trimmedData.fromJsonString();
+            json|error payload = data.fromJsonString();
             if payload is error {
-                return self.failStream(error ai:LlmInvalidResponseError(
+                return self.modelStream.failWith(error ai:LlmInvalidResponseError(
                         "Invalid or malformed chunk received from the model", payload));
             }
             string? errorMessage = extractStreamErrorFrame(payload);
             if errorMessage is string {
-                return self.failStream(
+                return self.modelStream.failWith(
                         error ai:LlmError(string `Error received mid-stream from the model: ${errorMessage}`));
             }
             MistralStreamChunk|error wireChunk = payload.cloneWithType();
             if wireChunk is error {
-                return self.failStream(error ai:LlmInvalidResponseError(
+                return self.modelStream.failWith(error ai:LlmInvalidResponseError(
                         "Unexpected chunk shape received from the model", wireChunk));
             }
-            self.recordUsage(wireChunk);
+            // A chunk may carry usage alongside a finish reason, or alone (the final usage-only
+            // chunk on the open-models endpoint), so this runs for every chunk.
+            MistralUsage? usage = wireChunk.usage;
+            if usage is MistralUsage {
+                self.modelStream.addUsage(usage.prompt_tokens, usage.completion_tokens);
+            }
             if hasOpenAiCompatFinishReason(wireChunk) {
-                self.markCompleted();
+                self.modelStream.markCompleted();
             }
             ai:ChatMessageChunk? chunk = toAiChunkOpenAiCompat(wireChunk);
             if chunk is () {
                 continue;
             }
-            self.recordChunk(chunk);
-            return {value: chunk};
+            return self.modelStream.emit(chunk);
         }
     }
 
     public isolated function close() returns ai:Error? {
-        if !self.markDone() {
-            self.span.close();
-        }
-        error? result = self.sseStream.close();
-        if result is error {
-            return error ai:LlmConnectionError("Error while closing the model stream", result);
-        }
-        return ();
-    }
-
-    private isolated function recordChunk(ai:ChatMessageChunk chunk) {
-        recordChunkOnSpan(self.span, chunk);
-    }
-
-    // The OpenAI-compatible wire format reports token usage on the raw chunk, not on
-    // `ai:ChatMessageChunk`, so it is pushed onto the span directly from `w`. A chunk may
-    // carry usage alongside a finish reason, or alone (the final chunk sent when
-    // `stream_options: { include_usage: true }` is set), so this runs for every chunk.
-    private isolated function recordUsage(MistralStreamChunk w) {
-        MistralUsage? usage = w.usage;
-        if usage is MistralUsage {
-            int? promptTokens = usage.prompt_tokens;
-            if promptTokens is int {
-                self.span.addInputTokenCount(promptTokens);
-            }
-            int? completionTokens = usage.completion_tokens;
-            if completionTokens is int {
-                self.span.addOutputTokenCount(completionTokens);
-            }
-        }
-    }
-
-    // The transport ended. That is a clean finish only once the model has signalled the end of
-    // its answer; otherwise the connection dropped mid-answer and what arrived is truncated.
-    private isolated function endOfTransport() returns ai:Error? {
-        if self.isCompleted() {
-            return self.finish();
-        }
-        return self.failStream(error ai:LlmConnectionError("Model stream ended before the response was complete"));
-    }
-
-    // A read failure after the model signalled completion loses nothing the caller needs, so it
-    // is logged and the stream ends normally; before that point it fails the stream.
-    private isolated function readFailure(error cause) returns ai:Error? {
-        ai:Error err = error ai:LlmConnectionError("Error while reading the model stream", cause);
-        if self.isCompleted() {
-            log:printWarn("Failed to read the end of a completed model stream", err);
-            return self.finish();
-        }
-        return self.failStream(err);
-    }
-
-    private isolated function markCompleted() {
-        lock {
-            self.completed = true;
-        }
-    }
-
-    private isolated function isCompleted() returns boolean {
-        lock {
-            return self.completed;
-        }
-    }
-
-    private isolated function finish() returns () {
-        if !self.markDone() {
-            self.span.close();
-        }
-        return ();
-    }
-
-    // Ends the stream with an error, closing the span exactly once.
-    private isolated function failStream(ai:Error err) returns ai:Error {
-        if !self.markDone() {
-            self.span.close(err);
-        }
-        return err;
-    }
-
-    private isolated function isDone() returns boolean {
-        lock {
-            return self.done;
-        }
-    }
-
-    // Marks the stream as done, returning whether it was already marked before this call.
-    private isolated function markDone() returns boolean {
-        lock {
-            boolean wasDone = self.done;
-            self.done = true;
-            return wasDone;
-        }
-    }
-}
-
-# Records the response id and finish reason a completed streaming chunk carries onto the
-# chat span, so streamed generations report the same trace attributes as `chat()` does.
-# Token usage is reported separately by each iterator, straight from the provider's raw
-# wire format, since `ai:ChatMessageChunk` carries no usage field.
-#
-# + span - The chat span for the streaming request
-# + chunk - The normalized chunk just yielded to the caller
-isolated function recordChunkOnSpan(observe:ChatSpan span, ai:ChatMessageChunk chunk) {
-    string? id = chunk.id;
-    if id is string {
-        span.addResponseId(id);
-    }
-    ai:FinishReason? finishReason = chunk.finishReason;
-    if finishReason is ai:FinishReason {
-        span.addFinishReason(finishReason);
-        span.addOutputType(observe:TEXT);
+        return self.modelStream.close();
     }
 }
 

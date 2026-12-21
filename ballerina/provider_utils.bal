@@ -714,43 +714,19 @@ isolated function convertMessageToJson(ai:ChatMessage[]|ai:ChatMessage messages)
     if messages is ai:ChatUserMessage|ai:ChatSystemMessage {
         return {role: messages.role, content: check getChatMessageStringContent(messages.content), name: messages.name};
     }
-    return messages;
+    // Packed tool-call ids carry Gemini thought signatures, several KB each, which a trace must not hold.
+    if messages is ai:ChatAssistantMessage {
+        return stripThoughtSignatures(messages);
+    }
+    ai:ChatFunctionMessage functionMessage = {role: messages.role, content: messages.content, name: messages.name};
+    string? id = unpackToolCallId(messages.id).id;
+    if id is string {
+        functionMessage.id = id;
+    }
+    return functionMessage;
 }
 
 // ── HTTP error helper ─────────────────────────────────────────────────────────
-
-// ── generateAsStream() orchestration ────────────────────────────────────────
-
-# Projects a normalized `ai:ChatMessageChunk` stream onto its answer text, yielding each
-# non-empty `content` fragment and skipping tool-call, reasoning and finish-only chunks.
-# Backs `ModelProvider.generateAsStream`; closing it closes the underlying chunk stream.
-class ChunkTextIterator {
-    private stream<ai:ChatMessageChunk, ai:Error?> chunks;
-
-    isolated function init(stream<ai:ChatMessageChunk, ai:Error?> chunks) {
-        self.chunks = chunks;
-    }
-
-    public isolated function next() returns record {|string value;|}|ai:Error? {
-        while true {
-            record {|ai:ChatMessageChunk value;|}|ai:Error? next = self.chunks.next();
-            if next is () {
-                return ();
-            }
-            if next is ai:Error {
-                return next;
-            }
-            string? content = next.value.content;
-            if content is string && content.length() > 0 {
-                return {value: content};
-            }
-        }
-    }
-
-    public isolated function close() returns ai:Error? {
-        return self.chunks.close();
-    }
-}
 
 # Opens a Server-Sent Event stream against a Vertex AI streaming endpoint.
 #

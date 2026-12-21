@@ -642,7 +642,9 @@ isolated function mapGeminiFinishReason(string? finishReason, boolean hasToolCal
             finishReason == "PROHIBITED_CONTENT" || finishReason == "SPII" {
         return ai:CONTENT_FILTER;
     }
-    return ();
+    // Any other reason (`MALFORMED_FUNCTION_CALL`, `OTHER`, `LANGUAGE`, `IMAGE_SAFETY`, ...) ended
+    // the answer for a reason the normalized set doesn't name.
+    return ai:OTHER;
 }
 
 # Maps a single Anthropic Messages API stream event onto a normalized
@@ -743,7 +745,12 @@ isolated function mapAnthropicStopReason(string? stopReason) returns ai:FinishRe
     if stopReason == "tool_use" {
         return ai:TOOL_CALLS;
     }
-    return ();
+    if stopReason == "refusal" {
+        return ai:CONTENT_FILTER;
+    }
+    // Any other reason (such as `pause_turn`) ended the answer for a reason the normalized set
+    // doesn't name.
+    return ai:OTHER;
 }
 
 # Maps a streamed OpenAI-compatible chunk (Mistral or an open-models publisher, including
@@ -809,6 +816,9 @@ isolated function toAiChunkOpenAiCompat(MistralStreamChunk w) returns ai:ChatMes
 # + finishReason - The finish reason string from the wire chunk
 # + return - The mapped `ai:FinishReason`, or `()` when absent/unrecognized
 isolated function mapOpenAiCompatFinishReason(string? finishReason) returns ai:FinishReason? {
+    if finishReason is () {
+        return ();
+    }
     if finishReason == "stop" {
         return ai:STOP;
     }
@@ -821,5 +831,5 @@ isolated function mapOpenAiCompatFinishReason(string? finishReason) returns ai:F
     if finishReason == "content_filter" {
         return ai:CONTENT_FILTER;
     }
-    return ();
+    return ai:OTHER;
 }

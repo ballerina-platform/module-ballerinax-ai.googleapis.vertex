@@ -60,12 +60,21 @@ isolated function assertStreamFlag(json payload) {
     }
 }
 
-// The OpenAI-compatible endpoints omit `usage` from a stream unless it is opted into.
+// The open-models endpoint omits `usage` from a stream unless it is opted into.
 isolated function assertUsageOptIn(json payload) {
     assertStreamFlag(payload);
     if payload is map<json> {
         test:assertEquals(payload["stream_options"], {"include_usage": true},
                 "the streaming request must opt in to usage reporting");
+    }
+}
+
+// Mistral reports usage without being asked and isn't documented to accept `stream_options`,
+// so its streaming request must not carry it.
+isolated function assertNoUsageOptIn(json payload) {
+    assertStreamFlag(payload);
+    if payload is map<json> {
+        test:assertFalse(payload.hasKey("stream_options"), "a Mistral streaming request must not send stream_options");
     }
 }
 
@@ -247,7 +256,7 @@ service /llm/vertexai on new http:Listener(8092) {
             @http:Payload json payload) returns stream<http:SseEvent, error?> {
         assertBearerAuth(authHeader);
         assertStreamAction(modelId, ":streamRawPredict");
-        assertUsageOptIn(payload);
+        assertNoUsageOptIn(payload);
         return toSseStream([
             MISTRAL_TEXT_ROLE_CHUNK.toJsonString(),
             MISTRAL_TEXT_CHUNK_1.toJsonString(),
@@ -290,7 +299,7 @@ service /llm/vertexai on new http:Listener(8105) {
             @http:Payload json payload) returns stream<http:SseEvent, error?> {
         assertBearerAuth(authHeader);
         assertStreamAction(modelId, ":streamRawPredict");
-        assertUsageOptIn(payload);
+        assertNoUsageOptIn(payload);
         return toSseStream([
             MISTRAL_TOOL_START_CHUNK.toJsonString(),
             MISTRAL_TOOL_ARG_CHUNK_1.toJsonString(),
@@ -646,5 +655,57 @@ service /llm/vertexai on new http:Listener(8112) {
     resource function post v1/projects/[string projectId]/locations/[string location]/publishers/google/models/[string modelId](
             @http:Payload json _payload) returns stream<http:SseEvent, error?> {
         return toSseStream([GEMINI_SIGNED_TOOL_CHUNK_1.toJsonString(), GEMINI_SIGNED_TOOL_CHUNK_2.toJsonString()]);
+    }
+}
+
+// ── Gemini: unrecognised finish reason with no output — port 8113 ──────────
+// `MALFORMED_FUNCTION_CALL` ends the answer before anything reaches the caller.
+final json GEMINI_MALFORMED_CALL_CHUNK = {
+    "candidates": [{"finishReason": "MALFORMED_FUNCTION_CALL", "index": 0}],
+    "responseId": "gemini-stream-malformed-call"
+};
+
+service /llm/vertexai on new http:Listener(8113) {
+    resource function post v1/projects/[string projectId]/locations/[string location]/publishers/google/models/[string modelId](
+            @http:Payload json _payload) returns stream<http:SseEvent, error?> {
+        return toSseStream([GEMINI_MALFORMED_CALL_CHUNK.toJsonString()]);
+    }
+}
+
+// ── Gemini: answer stopped at the token limit — port 8114 ──────────────────
+final json GEMINI_MAX_TOKENS_CHUNK = {
+    "candidates": [{"content": {"role": "model", "parts": []}, "finishReason": "MAX_TOKENS", "index": 0}],
+    "responseId": "gemini-stream-text"
+};
+
+service /llm/vertexai on new http:Listener(8114) {
+    resource function post v1/projects/[string projectId]/locations/[string location]/publishers/google/models/[string modelId](
+            @http:Payload json _payload) returns stream<http:SseEvent, error?> {
+        return toSseStream([GEMINI_TEXT_CHUNK_1.toJsonString(), GEMINI_MAX_TOKENS_CHUNK.toJsonString()]);
+    }
+}
+
+// ── Gemini: unrecognised finish reason after the answer — port 8115 ────────
+final json GEMINI_OTHER_FINISH_CHUNK = {
+    "candidates": [{"content": {"role": "model", "parts": []}, "finishReason": "LANGUAGE", "index": 0}],
+    "responseId": "gemini-stream-text"
+};
+
+service /llm/vertexai on new http:Listener(8115) {
+    resource function post v1/projects/[string projectId]/locations/[string location]/publishers/google/models/[string modelId](
+            @http:Payload json _payload) returns stream<http:SseEvent, error?> {
+        return toSseStream([GEMINI_TEXT_CHUNK_1.toJsonString(), GEMINI_OTHER_FINISH_CHUNK.toJsonString()]);
+    }
+}
+
+// ── Anthropic: refusal — port 8116 ──────────────────────────────────────────
+service /llm/vertexai on new http:Listener(8116) {
+    resource function post v1/projects/[string projectId]/locations/[string location]/publishers/anthropic/models/[string modelId](
+            @http:Payload json _payload) returns stream<http:SseEvent, error?> {
+        return toSseStream([
+            ANTH_TEXT_MSG_START.toJsonString(),
+            {"type": "message_delta", "delta": {"stop_reason": "refusal"}, "usage": {"output_tokens": 0}}.toJsonString(),
+            ANTH_TEXT_MSG_STOP.toJsonString()
+        ]);
     }
 }

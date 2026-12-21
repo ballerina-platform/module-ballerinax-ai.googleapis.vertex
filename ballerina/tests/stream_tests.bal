@@ -15,6 +15,7 @@
 // under the License.
 
 import ballerina/ai;
+import ballerina/ai.observe;
 import ballerina/test;
 
 // ── Streaming test suite ────────────────────────────────────────────────────
@@ -690,4 +691,125 @@ function testGeminiThoughtSignatureRoundTripsThroughStream() returns error? {
     ];
     var [contents, _] = check convertMessagesToVertexAiContents(conversation);
     assertSignedTurnRebuilt(contents);
+}
+
+const GEMINI_STREAM_MALFORMED_CALL_URL = "http://localhost:8113/llm/vertexai";
+const GEMINI_STREAM_MAX_TOKENS_URL = "http://localhost:8114/llm/vertexai";
+const GEMINI_STREAM_OTHER_FINISH_URL = "http://localhost:8115/llm/vertexai";
+const ANTHROPIC_STREAM_REFUSAL_URL = "http://localhost:8116/llm/vertexai";
+
+// An answer that ends on an unrecognised reason before any output fails, as it does in chat(),
+// instead of ending cleanly as an empty answer.
+@test:Config
+function testGeminiStreamFailsOnUnrecognisedFinishWithoutOutput() returns error? {
+    ModelProvider p = check new (TEST_AUTH, PROJECT_ID, GEMINI_2_0_FLASH, LOCATION, GEMINI_STREAM_MALFORMED_CALL_URL);
+    stream<ai:ChatMessageChunk, ai:Error?> chunks = check p->chatAsStream(
+        [{role: ai:USER, content: "Weather in London?"}], [WEATHER_TOOL]);
+    var [text, end] = readUntilEnd(chunks);
+    test:assertEquals(text, "");
+    test:assertTrue(end is ai:LlmInvalidResponseError, "expected LlmInvalidResponseError");
+    if end is ai:Error {
+        test:assertTrue(end.message().includes("MALFORMED_FUNCTION_CALL"), end.message());
+    }
+}
+
+// After output has reached the caller, an unrecognised reason is reported as `other`.
+@test:Config
+function testGeminiStreamReportsUnrecognisedFinishAsOther() returns error? {
+    ModelProvider p = check new (TEST_AUTH, PROJECT_ID, GEMINI_2_0_FLASH, LOCATION, GEMINI_STREAM_OTHER_FINISH_URL);
+    stream<ai:ChatMessageChunk, ai:Error?> chunks = check p->chatAsStream([{role: ai:USER, content: "Say hello"}]);
+    ai:FinishReason? finishReason = ();
+    check from ai:ChatMessageChunk chunk in chunks
+        do {
+            finishReason = chunk.finishReason ?: finishReason;
+        };
+    test:assertEquals(finishReason, ai:OTHER);
+}
+
+@test:Config
+function testAnthropicStreamReportsRefusalAsContentFilter() returns error? {
+    ModelProvider p = check new (TEST_AUTH, PROJECT_ID, "anthropic/claude-test-model", LOCATION,
+            ANTHROPIC_STREAM_REFUSAL_URL);
+    stream<ai:ChatMessageChunk, ai:Error?> chunks = check p->chatAsStream([{role: ai:USER, content: "Say hello"}]);
+    ai:FinishReason? finishReason = ();
+    check from ai:ChatMessageChunk chunk in chunks
+        do {
+            finishReason = chunk.finishReason ?: finishReason;
+        };
+    test:assertEquals(finishReason, ai:CONTENT_FILTER);
+}
+
+// generateAsStream has no finish reason to show, so an answer cut at the token limit ends with
+// an error after the text that arrived.
+@test:Config
+function testGenerateAsStreamFailsWhenStoppedAtTokenLimit() returns error? {
+    ModelProvider p = check new (TEST_AUTH, PROJECT_ID, GEMINI_2_0_FLASH, LOCATION, GEMINI_STREAM_MAX_TOKENS_URL);
+    stream<string, ai:Error?> text = check p->generateAsStream(`Say hello`);
+    string received = "";
+    ai:Error? end = ();
+    while true {
+        record {|string value;|}|ai:Error? next = text.next();
+        if next is () || next is ai:Error {
+            end = next;
+            break;
+        }
+        received += next.value;
+    }
+    test:assertEquals(received, "Hello");
+    test:assertTrue(end is ai:LlmInvalidGenerationError, "expected LlmInvalidGenerationError");
+}
+
+// When tracing is on, the stream assembles what the caller received into the span's output.
+@test:Config
+function testStreamAssemblesOutputMessage() returns error? {
+    ModelStream modelStream = new (toSseStream([
+            GEMINI_TEXT_CHUNK_1.toJsonString(),
+            GEMINI_SIGNED_TOOL_CHUNK_1.toJsonString(),
+            GEMINI_SIGNED_TOOL_CHUNK_2.toJsonString()
+        ]), observe:createChatSpan("test-model"), true);
+    stream<ai:ChatMessageChunk, ai:Error?> chunks = new (new GeminiChunkIterator(modelStream));
+    check from ai:ChatMessageChunk _ in chunks
+        do {
+        };
+
+    ai:ChatAssistantMessage? output = modelStream.outputMessage();
+    if output is () {
+        test:assertFail("expected an assembled output message");
+    }
+    test:assertEquals(output.content, "Hello");
+    ai:FunctionCall[] calls = output.toolCalls ?: [];
+    test:assertEquals(calls.length(), 2);
+    test:assertEquals(calls[0].name, "get_weather");
+    test:assertEquals(calls[0].arguments, {"city": "London"});
+    test:assertEquals(calls[1].arguments, {"city": "Paris"});
+    // The span records the calls without their thought signatures.
+    ai:FunctionCall[] traced = stripThoughtSignatures(output).toolCalls ?: [];
+    test:assertFalse((traced[0].id ?: "").includes(THOUGHT_SIGNATURE_MARKER));
+}
+
+// With tracing off, a stream keeps nothing of the answer.
+@test:Config
+function testStreamKeepsNoOutputWhenNotRecording() returns error? {
+    ModelStream modelStream = new (toSseStream([GEMINI_TEXT_CHUNK_1.toJsonString(), GEMINI_TEXT_CHUNK_FINAL.toJsonString()]),
+            observe:createChatSpan("test-model"), false);
+    stream<ai:ChatMessageChunk, ai:Error?> chunks = new (new GeminiChunkIterator(modelStream));
+    check from ai:ChatMessageChunk _ in chunks
+        do {
+        };
+    test:assertEquals(modelStream.outputMessage(), ());
+}
+
+// The messages recorded as a span's input carry no thought signatures either.
+@test:Config
+function testInputMessagesForSpanCarryNoThoughtSignatures() returns error? {
+    string packed = "call-1" + THOUGHT_SIGNATURE_MARKER + "c2lnbmF0dXJlLW9uZQ==";
+    ai:ChatMessage[] conversation = [
+        {role: ai:USER, content: "Weather in London?"},
+        {role: ai:ASSISTANT, toolCalls: [{name: "get_weather", arguments: {"city": "London"}, id: packed}]},
+        {role: "function", name: "get_weather", id: packed, content: "11 degrees"}
+    ];
+    json recorded = check convertMessageToJson(conversation);
+    string text = recorded.toJsonString();
+    test:assertFalse(text.includes("c2lnbmF0dXJlLW9uZQ=="), text);
+    test:assertTrue(text.includes("\"call-1\""), text);
 }
