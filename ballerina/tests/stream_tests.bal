@@ -600,3 +600,94 @@ function testParallelFunctionResultsShareOneGeminiMessage() returns error? {
     test:assertEquals(parallel[1].functionResponse?.response, {"output": "19 degrees"});
     test:assertEquals((contents[6].parts ?: []).length(), 1, "a later single result stays on its own");
 }
+
+const GEMINI_STREAM_SIGNED_TOOL_URL = "http://localhost:8112/llm/vertexai";
+const SIGNATURE = "c2lnbmF0dXJlLW9uZQ==";
+
+// Checks the request contents rebuilt from a signed parallel turn: one model message holding
+// both calls, the signature on the first call's part only, no markers left in any id, and
+// one user message holding both results.
+function assertSignedTurnRebuilt(VertexAiContent[] contents) {
+    test:assertEquals(contents.length(), 3, "user, one model turn, one results message");
+    VertexAiPart[] modelParts = contents[1].parts ?: [];
+    test:assertEquals(contents[1].role, "model");
+    test:assertEquals(modelParts.length(), 2, "both calls belong to one model turn");
+    test:assertEquals(modelParts[0].thoughtSignature, SIGNATURE, "the signature goes back on the first call");
+    test:assertEquals(modelParts[1].thoughtSignature, (), "the second call carries no signature");
+    test:assertEquals(modelParts[0].functionCall?.id, (), "no marker may leak into the call id");
+    test:assertEquals(modelParts[1].functionCall?.id, ());
+    VertexAiPart[] resultParts = contents[2].parts ?: [];
+    test:assertEquals(contents[2].role, "user");
+    test:assertEquals(resultParts.length(), 2);
+    test:assertEquals(resultParts[0].functionResponse?.id, ());
+}
+
+// chat() carries Gemini 3's thought signature out on the call id and the next request sends
+// it back on the same part, even when the agent replays the turn one call per message.
+@test:Config
+function testGeminiThoughtSignatureRoundTripsThroughChat() returns error? {
+    VertexAiResponse response = {
+        candidates: [{
+            content: {role: "model", parts: [
+                {functionCall: {name: "get_weather", args: {"city": "London"}}, thoughtSignature: SIGNATURE},
+                {functionCall: {name: "get_weather", args: {"city": "Paris"}}}
+            ]},
+            finishReason: "STOP"
+        }]
+    };
+    ai:ChatAssistantMessage message = check buildChatAssistantMessage(response);
+    ai:FunctionCall[] calls = message.toolCalls ?: [];
+    test:assertEquals(calls.length(), 2);
+    test:assertTrue((calls[0].id ?: "").includes(SIGNATURE), "the signature must ride on the first call's id");
+
+    // As one assistant message, the way chat() returned it.
+    ai:ChatMessage[] asReturned = [
+        {role: ai:USER, content: "Weather in London and Paris?"},
+        message,
+        {role: "function", name: "get_weather", id: calls[0].id, content: "11 degrees"},
+        {role: "function", name: "get_weather", id: calls[1].id, content: "19 degrees"}
+    ];
+    var [contents, _] = check convertMessagesToVertexAiContents(asReturned);
+    assertSignedTurnRebuilt(contents);
+
+    // As the agent replays it: one assistant message per call, each followed by its result.
+    ai:ChatMessage[] asReplayed = [
+        {role: ai:USER, content: "Weather in London and Paris?"},
+        {role: ai:ASSISTANT, toolCalls: [calls[0]]},
+        {role: "function", name: "get_weather", id: calls[0].id, content: "11 degrees"},
+        {role: ai:ASSISTANT, toolCalls: [calls[1]]},
+        {role: "function", name: "get_weather", id: calls[1].id, content: "19 degrees"}
+    ];
+    var [replayed, _] = check convertMessagesToVertexAiContents(asReplayed);
+    assertSignedTurnRebuilt(replayed);
+
+    // Traces get the plain call, without the multi-kilobyte signature.
+    ai:FunctionCall[] traced = stripThoughtSignatures(message).toolCalls ?: [];
+    test:assertEquals(traced[0].id, ());
+}
+
+// chatAsStream carries the signature on the streamed tool-call id the same way.
+@test:Config
+function testGeminiThoughtSignatureRoundTripsThroughStream() returns error? {
+    ModelProvider p = check new (TEST_AUTH, PROJECT_ID, GEMINI_2_0_FLASH, LOCATION, GEMINI_STREAM_SIGNED_TOOL_URL);
+    stream<ai:ChatMessageChunk, ai:Error?> chunks = check p->chatAsStream(
+        [{role: ai:USER, content: "Weather in London and Paris?"}], [WEATHER_TOOL]);
+    ai:FunctionCall[] calls = [];
+    check from ai:ChatMessageChunk chunk in chunks
+        do {
+            foreach ai:ToolCallChunk toolCall in chunk.toolCalls ?: [] {
+                map<json> arguments = check (toolCall.arguments ?: "{}").fromJsonStringWithType();
+                calls.push({name: toolCall.name ?: "", arguments, id: toolCall.id});
+            }
+        };
+    test:assertEquals(calls.length(), 2);
+
+    ai:ChatMessage[] conversation = [
+        {role: ai:USER, content: "Weather in London and Paris?"},
+        {role: ai:ASSISTANT, toolCalls: calls},
+        {role: "function", name: "get_weather", id: calls[0].id, content: "11 degrees"},
+        {role: "function", name: "get_weather", id: calls[1].id, content: "19 degrees"}
+    ];
+    var [contents, _] = check convertMessagesToVertexAiContents(conversation);
+    assertSignedTurnRebuilt(contents);
+}

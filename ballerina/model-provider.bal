@@ -207,7 +207,7 @@ public isolated distinct client class ModelProvider {
         span.addResponseId(result.responseId);
         span.addInputTokenCount(result.inputTokens ?: 0);
         span.addOutputTokenCount(result.outputTokens ?: 0);
-        span.addOutputMessages(result.message);
+        span.addOutputMessages(stripThoughtSignatures(result.message));
         span.addOutputType(observe:TEXT);
         span.close();
         return result.message;

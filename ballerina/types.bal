@@ -149,6 +149,11 @@ type VertexAiPart record {
     VertexAiBlob inlineData?;
     VertexAiFunctionCall functionCall?;
     VertexAiFunctionResponse functionResponse?;
+    // Opaque record of the reasoning behind this part. Gemini 3 returns one on the
+    // `functionCall` part that opens a model turn and rejects a later request that replays
+    // the call without it ("Function call is missing a thought_signature"), so it has to be
+    // sent back on the same part.
+    string thoughtSignature?;
 };
 
 # Represents inline binary data (e.g., an image encoded in base64).
@@ -159,12 +164,16 @@ type VertexAiBlob record {
 
 # Represents a function call returned by the model.
 type VertexAiFunctionCall record {
+    # Correlation id Gemini may send with a call; the matching response must echo it back
+    string id?;
     string name;
     map<json> args?;
 };
 
 # Represents a function response provided to the model.
 type VertexAiFunctionResponse record {
+    # The id of the call this result answers, when Gemini sent one
+    string id?;
     string name;
     map<json> response;
 };
@@ -571,11 +580,18 @@ isolated function toAiChunkGemini(VertexAiResponse w, int startToolCallIndex = 0
             }
             VertexAiFunctionCall? fc = part.functionCall;
             if fc is VertexAiFunctionCall {
-                toolCalls.push({
+                ai:ToolCallChunk toolCall = {
                     index: nextToolCallIndex,
                     name: fc.name,
                     arguments: (fc.args ?: {}).toJsonString()
-                });
+                };
+                // The thought signature rides on the id, as in `chat`; every call after the
+                // first in the stream continues the same model turn.
+                string? id = packToolCallId(fc.id, part.thoughtSignature, nextToolCallIndex > 0);
+                if id is string {
+                    toolCall.id = id;
+                }
+                toolCalls.push(toolCall);
                 nextToolCallIndex += 1;
             }
         }

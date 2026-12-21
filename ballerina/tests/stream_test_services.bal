@@ -620,3 +620,31 @@ service /llm/vertexai on new http:Listener(8111) {
         return toSseStream([GEMINI_SPLIT_TOOL_CALL_CHUNK.toJsonString(), GEMINI_SPLIT_TOOL_FINISH_CHUNK.toJsonString()]);
     }
 }
+
+// ── Gemini 3: signed parallel function calls, streamed — port 8112 ──────────
+// Gemini 3 signs the first function-call part of a turn; the signature must come back.
+final json GEMINI_SIGNED_TOOL_CHUNK_1 = {
+    "candidates": [{
+        "content": {"role": "model", "parts": [{
+            "functionCall": {"name": "get_weather", "args": {"city": "London"}},
+            "thoughtSignature": "c2lnbmF0dXJlLW9uZQ=="
+        }]},
+        "index": 0
+    }],
+    "responseId": "gemini-stream-signed"
+};
+final json GEMINI_SIGNED_TOOL_CHUNK_2 = {
+    "candidates": [{
+        "content": {"role": "model", "parts": [{"functionCall": {"name": "get_weather", "args": {"city": "Paris"}}}]},
+        "finishReason": "STOP",
+        "index": 0
+    }],
+    "responseId": "gemini-stream-signed"
+};
+
+service /llm/vertexai on new http:Listener(8112) {
+    resource function post v1/projects/[string projectId]/locations/[string location]/publishers/google/models/[string modelId](
+            @http:Payload json _payload) returns stream<http:SseEvent, error?> {
+        return toSseStream([GEMINI_SIGNED_TOOL_CHUNK_1.toJsonString(), GEMINI_SIGNED_TOOL_CHUNK_2.toJsonString()]);
+    }
+}

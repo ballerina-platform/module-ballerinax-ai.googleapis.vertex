@@ -94,7 +94,10 @@ isolated function convertMessagesToVertexAiContents(ai:ChatMessage[]|ai:ChatUser
         return [contents, ()];
     }
 
-    foreach ai:ChatMessage message in messages {
+    int index = 0;
+    while index < messages.length() {
+        ai:ChatMessage message = messages[index];
+        index += 1;
         if message is ai:ChatSystemMessage {
             // Vertex AI system instructions go into the top-level systemInstruction field.
             // Accumulate parts from all system messages into a single instruction block.
@@ -104,25 +107,12 @@ isolated function convertMessagesToVertexAiContents(ai:ChatMessage[]|ai:ChatUser
             string text = check getChatMessageStringContent(message.content);
             contents.push({role: "user", parts: [{text}]});
         } else if message is ai:ChatAssistantMessage {
-            VertexAiContent assistantContent = check buildVertexAiAssistantContent(message);
-            contents.push(assistantContent);
+            // Consumes the tool results that follow, and any continuation of the same parallel
+            // batch, so the whole exchange lands in the two content entries Gemini expects.
+            index = check appendAssistantTurn(messages, index - 1, contents);
         } else if message is ai:ChatFunctionMessage {
-            // Function results go into a user-role message with functionResponse parts
-            map<json> responseBody = {};
-            string? msgContent = message.content;
-            if msgContent is string {
-                // Wrap plain string content in a map<json> for functionResponse
-                responseBody["output"] = msgContent;
-            }
-            VertexAiPart responsePart = {functionResponse: {name: message.name, response: responseBody}};
-            // Gemini needs every result of one function-call turn in a single message, with as
-            // many functionResponse parts as the turn had calls, so consecutive results are merged.
-            VertexAiContent? previous = contents.length() > 0 ? contents[contents.length() - 1] : ();
-            if previous is VertexAiContent && isFunctionResponseContent(previous) {
-                (previous.parts ?: []).push(responsePart);
-            } else {
-                contents.push({role: "user", parts: [responsePart]});
-            }
+            // A result with no assistant turn before it in this request.
+            contents.push({role: "user", parts: [functionResponsePart(message)]});
         }
     }
 
@@ -130,45 +120,93 @@ isolated function convertMessagesToVertexAiContents(ai:ChatMessage[]|ai:ChatUser
     return [contents, systemInstruction];
 }
 
-isolated function isFunctionResponseContent(VertexAiContent content) returns boolean {
-    VertexAiPart[] parts = content.parts ?: [];
-    if content.role != "user" || parts.length() == 0 {
-        return false;
+# Rebuilds one model turn, starting from the assistant message at `startIndex`, and appends
+# it, with the tool results that answer it, to `contents`.
+#
+# Gemini returns all parallel calls of a turn as one model message and signs only the first
+# call; the signature covers the turn. The agent runtime replays the turn as one assistant
+# message per call, so the later calls are folded back in (Gemini rejects them on their own),
+# and all the results go into a single `user` message with one `functionResponse` part per
+# call (Gemini rejects a request where the counts differ).
+#
+# + messages - The full message list
+# + startIndex - Index of the assistant message opening the turn
+# + contents - The contents being assembled; the model turn and its results are appended
+# + return - The index of the first message not consumed, or an error for an empty message
+isolated function appendAssistantTurn(ai:ChatMessage[] messages, int startIndex, VertexAiContent[] contents)
+        returns int|ai:Error {
+    ai:ChatMessage message = messages[startIndex];
+    VertexAiPart[] parts = message is ai:ChatAssistantMessage ? assistantParts(message) : [];
+    if parts.length() == 0 {
+        return error ai:Error("Assistant message has neither content nor tool calls");
     }
-    foreach VertexAiPart part in parts {
-        if part.functionResponse is () {
-            return false;
+    VertexAiPart[] resultParts = [];
+    int next = startIndex + 1;
+    while next < messages.length() {
+        ai:ChatMessage following = messages[next];
+        if following is ai:ChatFunctionMessage {
+            resultParts.push(functionResponsePart(following));
+        } else if following is ai:ChatAssistantMessage && continuesToolCallBatch(following) {
+            parts.push(...assistantParts(following));
+        } else {
+            break;
         }
+        next += 1;
     }
-    return true;
+    contents.push({role: "model", parts});
+    if resultParts.length() > 0 {
+        contents.push({role: "user", parts: resultParts});
+    }
+    return next;
 }
 
-isolated function buildVertexAiAssistantContent(ai:ChatAssistantMessage message)
-        returns VertexAiContent|ai:Error {
+# Builds the `model` parts for an assistant message: one `functionCall` part per tool call,
+# each carrying back the thought signature packed onto its id, then its text.
+#
+# + message - The assistant message to convert
+# + return - The parts, empty when the message carries neither content nor tool calls
+isolated function assistantParts(ai:ChatAssistantMessage message) returns VertexAiPart[] {
     VertexAiPart[] parts = [];
-
-    ai:FunctionCall[]? toolCalls = message.toolCalls;
-    if toolCalls is ai:FunctionCall[] && toolCalls.length() > 0 {
-        foreach ai:FunctionCall toolCall in toolCalls {
-            parts.push({
-                functionCall: {
-                    name: toolCall.name,
-                    args: toolCall.arguments ?: {}
-                }
-            });
+    foreach ai:FunctionCall toolCall in message.toolCalls ?: [] {
+        VertexAiFunctionCall call = {name: toolCall.name, args: toolCall.arguments ?: {}};
+        // The signature belongs on the part, and only Gemini's own id may go back on the wire.
+        ToolCallId toolCallId = unpackToolCallId(toolCall.id);
+        string? id = toolCallId.id;
+        if id is string {
+            call.id = id;
         }
+        VertexAiPart part = {functionCall: call};
+        string? signature = toolCallId.signature;
+        if signature is string {
+            part.thoughtSignature = signature;
+        }
+        parts.push(part);
     }
-
     string? content = message.content;
     if content is string && content.length() > 0 {
         parts.push({text: content});
     }
+    return parts;
+}
 
-    if parts.length() == 0 {
-        return error ai:Error("Assistant message has neither content nor tool calls");
+# Builds the `functionResponse` part for a tool-result message.
+#
+# + message - The tool-result message
+# + return - The part, echoing back only Gemini's own call id
+isolated function functionResponsePart(ai:ChatFunctionMessage message) returns VertexAiPart {
+    map<json> responseBody = {};
+    string? msgContent = message.content;
+    if msgContent is string {
+        // Wrap plain string content in a map<json> for functionResponse
+        responseBody["output"] = msgContent;
     }
-
-    return {role: "model", parts};
+    VertexAiFunctionResponse functionResponse = {name: message.name, response: responseBody};
+    // The agent copies the tool-call id onto the result, so it may carry a packed signature.
+    string? id = unpackToolCallId(message.id).id;
+    if id is string {
+        functionResponse.id = id;
+    }
+    return {functionResponse};
 }
 
 // ── Response parsing ──────────────────────────────────────────────────────────
@@ -220,10 +258,15 @@ isolated function buildChatAssistantMessage(VertexAiResponse response) returns a
         }
         VertexAiFunctionCall? functionCall = part.functionCall;
         if functionCall is VertexAiFunctionCall {
-            functionCalls.push({
-                name: functionCall.name,
-                arguments: functionCall.args ?: {}
-            });
+            ai:FunctionCall call = {name: functionCall.name, arguments: functionCall.args ?: {}};
+            // Gemini 3 rejects a replay of this call without the signature it arrived with, and
+            // `ai:FunctionCall` has no field for one, so it rides on the id. In a parallel batch
+            // Gemini signs the first call, so the rest are marked as continuations of it.
+            string? id = packToolCallId(functionCall.id, part.thoughtSignature, functionCalls.length() > 0);
+            if id is string {
+                call.id = id;
+            }
+            functionCalls.push(call);
         }
     }
     string? textContent = textAccumulator.length() > 0 ? textAccumulator : ();
@@ -798,4 +841,122 @@ isolated function buildHttpError(error httpError) returns ai:LlmConnectionError 
     }
     return error ai:LlmConnectionError(
         string `Failed to connect to Vertex AI: ${httpError.message()}`, httpError);
+}
+
+// ── Thought signatures ────────────────────────────────────────────────────────
+// Ported from the ballerinax/ai.google.gemini connector, which solved the same problem.
+//
+// Gemini 3 returns a `thoughtSignature` covering a model turn and rejects a later request
+// that replays that turn's calls without it. Two things have to survive the round trip out
+// through `ai:ChatAssistantMessage` and back: the signature, and, for parallel calls where
+// Gemini signs only the first part, which calls belong to that same turn. `ai:FunctionCall`
+// is a closed record and the agent runtime rebuilds it from persisted JSON, so the call id is
+// the only value that survives `ai:Memory`; both travel appended to it and are split off
+// before anything reaches the wire or a span. The markers cannot occur in a call id or in a
+// signature (base64), and the signature marker goes last since only a signature may run to
+// the end.
+const THOUGHT_SIGNATURE_MARKER = "|thought-signature:";
+const BATCH_CONTINUATION_MARKER = "|thought-continuation";
+
+# A tool-call id as it travels through `ai:FunctionCall`.
+type ToolCallId record {|
+    # Gemini's own `functionCall.id`, or `()` when it sent none
+    string? id;
+    # The `thoughtSignature` Gemini returned on this call's part, or `()` when it sent none
+    string? signature;
+    # Whether this call continues the parallel batch opened by an earlier call
+    boolean continuesBatch;
+|};
+
+# Packs what Gemini needs back onto the id handed to the caller as `ai:FunctionCall.id`.
+#
+# + id - The `functionCall.id` Gemini returned, or `()` when it returned none
+# + signature - The `thoughtSignature` on this call's part, if any
+# + continuesBatch - Whether an earlier call in the same turn opened it
+# + return - The composite id, or `()` when there is nothing to carry and no id
+isolated function packToolCallId(string? id, string? signature, boolean continuesBatch) returns string? {
+    boolean signed = signature is string && signature.length() > 0;
+    if !continuesBatch && !signed {
+        return id;
+    }
+    string packed = id ?: "";
+    if continuesBatch {
+        packed += BATCH_CONTINUATION_MARKER;
+    }
+    if signed {
+        packed += string `${THOUGHT_SIGNATURE_MARKER}${<string>signature}`;
+    }
+    return packed;
+}
+
+# Splits a packed id back into Gemini's own id, the turn's signature, and whether the call
+# continues a parallel batch. An unmarked id is returned unchanged as a plain call id.
+#
+# + packed - The id from an `ai:FunctionCall`
+# + return - The decomposed id
+isolated function unpackToolCallId(string? packed) returns ToolCallId {
+    if packed is () {
+        return {id: (), signature: (), continuesBatch: false};
+    }
+    string remainder = packed;
+    string? signature = ();
+    int? signatureIdx = remainder.indexOf(THOUGHT_SIGNATURE_MARKER);
+    if signatureIdx is int {
+        string packedSignature = remainder.substring(signatureIdx + THOUGHT_SIGNATURE_MARKER.length());
+        signature = packedSignature.length() > 0 ? packedSignature : ();
+        remainder = remainder.substring(0, signatureIdx);
+    }
+    boolean continuesBatch = false;
+    int? continuationIdx = remainder.indexOf(BATCH_CONTINUATION_MARKER);
+    if continuationIdx is int {
+        continuesBatch = true;
+        remainder = remainder.substring(0, continuationIdx);
+    }
+    // An empty remainder means Gemini sent no id of its own; it must not be echoed back.
+    return {id: remainder.length() > 0 ? remainder : (), signature, continuesBatch};
+}
+
+# Reports whether an assistant message only continues a parallel tool-call batch, and so
+# must be folded back into the turn that opened it.
+#
+# + message - The assistant message to classify
+# + return - `true` when every tool call in it continues an earlier batch
+isolated function continuesToolCallBatch(ai:ChatAssistantMessage message) returns boolean {
+    ai:FunctionCall[]? toolCalls = message.toolCalls;
+    if toolCalls is () || toolCalls.length() == 0 {
+        return false;
+    }
+    foreach ai:FunctionCall toolCall in toolCalls {
+        if !unpackToolCallId(toolCall.id).continuesBatch {
+            return false;
+        }
+    }
+    return true;
+}
+
+# Returns the assistant message with any packed signature stripped from its tool-call ids.
+# Signatures are multi-kilobyte opaque blobs that would bury the arguments in a trace.
+#
+# + message - The assistant message about to be recorded
+# + return - An equivalent message carrying only Gemini's own call ids
+isolated function stripThoughtSignatures(ai:ChatAssistantMessage message) returns ai:ChatAssistantMessage {
+    ai:FunctionCall[]? toolCalls = message.toolCalls;
+    if toolCalls is () {
+        return message;
+    }
+    ai:FunctionCall[] stripped = [];
+    foreach ai:FunctionCall toolCall in toolCalls {
+        ai:FunctionCall call = {name: toolCall.name, arguments: toolCall.arguments};
+        string? id = unpackToolCallId(toolCall.id).id;
+        if id is string {
+            call.id = id;
+        }
+        stripped.push(call);
+    }
+    ai:ChatAssistantMessage result = {role: message.role, content: message.content, toolCalls: stripped};
+    string? name = message?.name;
+    if name is string {
+        result.name = name;
+    }
+    return result;
 }
